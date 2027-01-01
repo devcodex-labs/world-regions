@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { performance } = require('node:perf_hooks')
 const { test } = require('node:test')
 const { DAY } = require('../src/model.cjs')
 const { Wikidata } = require('../src/wikidata.cjs')
@@ -182,4 +183,40 @@ test('batch detail preserves 50 input positions, path gaps and duplicate entries
   assert.deepEqual(await regions.getByIds([ids[0], ids[45], ids[0]], { includePath: true }),
     [rows.at(-1), rows[4], rows.at(-1)])
   assert.equal(source.calls.length, calls)
+})
+
+test('scoped discovery handles a slow first response and keeps time for hydration', async t => {
+  const api = new Wikidata('world-regions scoped discovery fixture')
+  let elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  const scopes = [
+    [{ countryCode: 'CN', countryId: 'Q148', withinId: 'Q16967', role: 'city' }, {}, 'Q1011138', /SELECT DISTINCT \?item WHERE/],
+    [{ countryCode: 'SG', countryId: 'Q334', role: 'city' }, { cityState: true }, 'Q334', /optimizer "None" \. \?item wdt:P17 wd:Q334/]
+  ]
+  let candidate
+  let queryPattern
+  const transport = t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    assert.match(url.searchParams.get('query'), queryPattern)
+    assert.equal(remainingMs(signal), 7000)
+    elapsed += 6900
+    return Response.json({ results: { bindings: [
+      { item: { value: 'http://www.wikidata.org/entity/' + candidate }, revision: { value: '123' } }
+    ] } })
+  })
+  api.listingRecords = async (ids, signal) => {
+    assert.deepEqual(ids, [candidate])
+    assert.equal(remainingMs(signal), 3100)
+    return { entities: [], members: [], missing: [], redirects: [] }
+  }
+  for (const [scope, context, id, pattern] of scopes) {
+    candidate = id
+    queryPattern = pattern
+    const operation = budget(undefined, 10000)
+    try {
+      const result = await api.options(scope, [], 40, operation.signal, context)
+      assert.deepEqual(result.ids, [id])
+      assert.equal(result.complete, true)
+    } finally { operation.dispose() }
+  }
+  assert.equal(transport.mock.callCount(), 2)
 })

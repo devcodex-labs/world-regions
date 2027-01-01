@@ -7,6 +7,10 @@ on:
         description: Reviewed main commit SHA
         required: true
         type: string
+      qids:
+        description: JSON array of 50 public Wikidata IDs
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -44,6 +48,8 @@ jobs:
           node-version: '24.24.0'
           package-manager-cache: false
       - name: Install the public baseline and compare independent databases
+        env:
+          WORLD_REGIONS_PUBLIC_QIDS: ${{ inputs.qids }}
         run: |
           $baseline = Join-Path $env:RUNNER_TEMP 'world-regions-baseline'
           $cache = Join-Path $env:RUNNER_TEMP 'world-regions-cache'

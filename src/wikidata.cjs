@@ -15,6 +15,7 @@ const MAX_PAYLOAD = 32 * 1024 * 1024
 const RETRY_DELAY_MS = 150
 const MAX_RETRY_WAIT_MS = 1000
 const MAX_WDQS_ATTEMPT_MS = 25000
+const MAX_SCOPE_DISCOVERY_MS = 7000
 const KNOWN_FIELDS = FIELD_KEYS
 const knownCountryTypes = new Map([
   ['Q3624078', 256], ['Q6256', 128], ['Q10711424', 96], ['Q779415', 64], ['Q161243', 32],
@@ -254,7 +255,7 @@ function scopedCandidates(root, candidate, limit) {
     '{ ' + descendantPath(root, i + 1, '?item') + ' }').join(' UNION ')
   return select('?item ?revision ?boundary', `
     hint:Query hint:optimizer "None" .
-    { { ${paths} } ${candidate} }
+    { { SELECT DISTINCT ?item WHERE { ${paths} } } ${candidate} }
     UNION { SELECT (true AS ?boundary) WHERE { ${descendantPath(root, MAX_SCOPE_HOPS + 1, '?leaf')} } LIMIT 1 }
   `, limit + 1, 'ORDER BY DESC(BOUND(?boundary)) STR(?item)')
 }
@@ -366,14 +367,14 @@ class Wikidata {
     this.now = now
   }
 
-  request(endpoint, parameters, signal) {
+  request(endpoint, parameters, signal, scopeDiscovery = false) {
     const url = new URL(endpoint)
     url.search = new URLSearchParams(parameters)
-    const key = JSON.stringify([this.userAgent, url.href])
-    return requests.join(key, signal, shared => this.fetch(url, shared))
+    const key = JSON.stringify([this.userAgent, url.href, scopeDiscovery])
+    return requests.join(key, signal, shared => this.fetch(url, shared, scopeDiscovery))
   }
 
-  async fetch(url, signal) {
+  async fetch(url, signal, scopeDiscovery = false) {
     const wdqs = url.hostname === 'query.wikidata.org'
     let longerWdqs = false
     let retryAt = 0
@@ -397,6 +398,9 @@ class Wikidata {
         if (longerWdqs) {
           const share = attempt === 0 ? Math.floor((remaining - RETRY_DELAY_MS) * 0.6) : remaining
           attemptMs = Math.min(MAX_WDQS_ATTEMPT_MS, Math.max(attemptMs, share))
+        } else if (scopeDiscovery && attempt === 0 && Number.isFinite(remaining)) {
+          // Required candidate discovery can take over four seconds. Reserve budget for hydration.
+          attemptMs = Math.max(attemptMs, Math.min(MAX_SCOPE_DISCOVERY_MS, Math.floor(remaining * 0.74)))
         }
         deadline = budget(signal, attemptMs)
         const response = await waitFor(fetch(url, { headers: { Accept: 'application/json', 'User-Agent': this.userAgent },
@@ -440,8 +444,8 @@ class Wikidata {
     }
   }
 
-  async sparql(query, signal) {
-    const result = await this.request(WDQS, { query }, signal)
+  async sparql(query, signal, scopeDiscovery = false) {
+    const result = await this.request(WDQS, { query }, signal, scopeDiscovery)
     if (!Array.isArray(result?.results?.bindings)) throw upstreamInvalid('SPARQL response has no result rows')
     return result.results.bindings
   }
@@ -675,14 +679,21 @@ class Wikidata {
     if (!classification.length) return { entities: [], redirects: [], ids: [], complete: false, reason: 'INSUFFICIENT_DATA' }
     // Territories can be independent ISO entrances while their members declare a sovereign country.
     const ancestor = withinId && withinId !== countryId ? withinId : context?.territorial ? countryId : undefined
-    const candidate = `VALUES ?kind { ${tuple(classification)} }
-      ?item wdt:P31 ?kind; schema:version ?revision .
+    const cityState = role === 'city' && context?.cityState
+    const anchored = !!(ancestor || cityState)
+    const typePattern = anchored ?
+      `?item wdt:P31 ?kind . FILTER(?kind IN (${classification.map(wd).join(', ')})) ?item schema:version ?revision .` :
+      `VALUES ?kind { ${tuple(classification)} }
+      ?item wdt:P31 ?kind; schema:version ?revision .`
+    const candidate = `${typePattern}
       FILTER NOT EXISTS { ?item wdt:P576 ?dissolved . FILTER (?dissolved <= NOW()) }
     `
     const cap = prefix.length + limit + 1
-    const query = ancestor ? scopedCandidates(ancestor, candidate, cap) :
-      select('?item ?revision', `${candidate} ?item wdt:P17 ${wd(countryId)} .`, cap, 'ORDER BY STR(?item)')
-    const rows = await this.sparql(query, signal)
+    const country = `?item wdt:P17 ${wd(countryId)} .`
+    const query = ancestor ? scopedCandidates(ancestor, candidate, cap) : select('?item ?revision',
+      cityState ? `hint:Query hint:optimizer "None" . ${country} ${candidate}` : `${candidate} ${country}`,
+      cap, 'ORDER BY STR(?item)')
+    const rows = await this.sparql(query, signal, anchored)
     const boundary = rows.some(row => value(row, 'boundary') === 'true')
     const candidates = rows.filter(row => value(row, 'boundary') !== 'true')
       .map(row => [entityID(row), Number(value(row, 'revision'))])

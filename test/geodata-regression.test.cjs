@@ -163,6 +163,8 @@ test('Wikidata uses anchored administrative paths and marks a detected deeper br
   }
   wikidata.listingRecords = async () => ({ members: [entity], redirects: [], missing: [] })
   const page = await wikidata.options({ ...zhejiangScope, countryId: 'Q148' }, [], 40, new AbortController().signal)
+  assert.match(query, /SELECT DISTINCT \?item WHERE \{/)
+  assert.match(query, /FILTER\(\?kind IN \(/)
   assert.match(query, /\?level1 wdt:P131 wd:Q16967/)
   assert.match(query, /\?leaf wdt:P131 \?level5/)
   assert.doesNotMatch(query, /wdt:P131\+|wdt:P17/)

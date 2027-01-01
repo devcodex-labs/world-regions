@@ -21,11 +21,20 @@ function load(root) {
 }
 
 function batch(path) {
-  if (!path) return undefined
-  const values = JSON.parse(readFileSync(path, 'utf8'))
-  assert.ok(Array.isArray(values) && values.length === 50 && new Set(values).size === 50 &&
-    values.every(id => typeof id === 'string' && /^Q[1-9][0-9]*$/.test(id)), 'Expected 50 distinct public QIDs in original order')
-  return values
+  const input = path ? readFileSync(path, 'utf8') : process.env.WORLD_REGIONS_PUBLIC_QIDS
+  if (!input) return undefined
+  const values = JSON.parse(input)
+  if (!path) assert.ok(Array.isArray(values), 'Provide only public QIDs to the workflow')
+  const spec = Array.isArray(values) ? { ids: values } : values
+  assert.ok(Array.isArray(spec.ids) && spec.ids.length === 50 && new Set(spec.ids).size === 50 &&
+    spec.ids.every(id => typeof id === 'string' && /^Q[1-9][0-9]{0,18}$/.test(id)), 'Expected 50 distinct public QIDs in original order')
+  if (spec.paths) assert.equal(spec.paths.length, spec.ids.length)
+  return spec
+}
+
+function batchRows(items) {
+  return items.map(item => ({ id: item.requestedId ?? item.id, status: item.status,
+    selectable: item.selectable ?? null, pathStatus: item.pathStatus ?? null, path: item.path?.map(node => node.id) ?? null }))
 }
 
 function requestKind(url) {
@@ -62,7 +71,8 @@ async function main() {
   const [baselinePath, candidatePath, rounds = '2', batchPath] = process.argv.slice(2)
   const versions = [load(baselinePath), ...(candidatePath === '-' ? [] : [load(candidatePath)])]
   assert.ok(['1', '2', '3'].includes(rounds))
-  const qids = batch(batchPath)
+  const spec = batch(batchPath)
+  const qids = spec?.ids
   const root = mkdtempSync(join(tmpdir(), 'world-regions-live-'))
   const nativeFetch = globalThis.fetch
   let active
@@ -153,19 +163,31 @@ async function main() {
     }
     if (qids) {
       const regions = open(module, directory, 'batch', 'zh-CN')
+      let cold
       try {
         await check(module, round, 'batch-50', async () => {
           const items = await regions.getByIds(qids, { includePath: true })
-          const paths = items.filter(item => item.pathStatus === 'complete' && item.selectable).length
+          const rows = batchRows(items)
+          const paths = items.filter(item => item.pathStatus === 'complete' && item.selectable && item.status === 'current').length
           const missing = items.filter(item => item.status === 'not_found').length
           const unavailable = items.filter(item => item.status === 'unavailable').length
           const ineligible = items.length - paths - missing - unavailable
-          observed({ paths, missing, ineligible, unavailable })
-          assert.deepEqual(items.map(item => item.requestedId ?? item.id), qids)
-          assert.deepEqual(active.observed, { paths: 45, missing: 4, ineligible: 1, unavailable: 0 })
-          const duplicate = await regions.getByIds([qids[0], qids[0]], { includePath: true })
-          assert.deepEqual(duplicate, [items[0], items[0]])
-          return { paths, missing, ineligible, unavailable, ordered: true, duplicate: true }
+          observed({ paths, missing, ineligible, unavailable, rows })
+          assert.deepEqual(rows.map(row => row.id), qids)
+          assert.deepEqual({ paths, missing, ineligible, unavailable }, { paths: 45, missing: 4, ineligible: 1, unavailable: 0 })
+          assert.equal(rows.filter(row => row.status === 'unverified' && row.pathStatus === 'partial' && row.selectable === false).length, 1)
+          if (spec.paths) assert.deepEqual(rows.map(row => row.path), spec.paths)
+          if (spec.unsupported) assert.deepEqual(rows.filter(row => row.status === 'unverified').map(row => row.id), spec.unsupported)
+          if (spec.missing) assert.deepEqual(rows.filter(row => row.status === 'not_found').map(row => row.id), spec.missing)
+          cold = rows
+          return active.observed
+        })
+        if (cold && round === 1) await check(module, round, 'batch-duplicate', async () => {
+          const input = [qids[0], qids[0], qids[1]]
+          const duplicate = await regions.getByIds(input, { includePath: true })
+          assert.deepEqual(batchRows(duplicate), [cold[0], cold[0], cold[1]])
+          assert.equal(active.requests.length, 0)
+          return { duplicate: true }
         })
       } finally { await regions.close() }
     }
@@ -273,7 +295,7 @@ async function main() {
       for (const module of round % 2 ? versions : [...versions].reverse()) await run(module, round)
     }
     const target = versions.at(-1)
-    await geography(target)
+    for (const module of versions) await geography(module)
     const measured = [...samples.values()]
     const failures = Object.fromEntries(versions.map(module =>
       [module.version, measured.filter(sample => sample.version === module.version && !sample.ok).length]))

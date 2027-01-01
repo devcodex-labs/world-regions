@@ -675,8 +675,10 @@ class Regions {
           limit = Math.max(current.proof?.length ?? 0, limit)
         }
         const known = continuation ? db.knownAncestors(current.ids, 192) : []
+        const country = db.entity(scope.countryId)
         return this.source.options(scope, continuation ? current.proof ?? [] : [], limit, shared,
-          { existing: id => db.entity(id), known, territorial: db.entity(scope.countryId)?.territorial })
+          { existing: id => db.entity(id), known, territorial: country?.territorial,
+            cityState: country?.roles.includes('country') && country.roles.includes('city') })
       }
       const previous = store?.scope(descriptor.key)
       checkCursorGeneration(cursor, previous)
