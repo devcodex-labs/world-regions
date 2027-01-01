@@ -9,7 +9,7 @@
 使用 Node.js 24.15.0 或更高的 24.x 版本。在应用目录从公共 npm 源安装固定版本。
 
 ```sh
-npm install @devcodex/world-regions@1.0.2
+npm install @devcodex/world-regions@1.0.3
 ```
 
 也可以在源码目录打出本地包。
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 然后在应用目录从本地归档安装。将示例路径替换成归档的实际位置。
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.2.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.3.tgz
 ```
 
 包没有运行时 npm 依赖，也没有安装生命周期脚本。安装和创建实例都不会下载数据。有效的国家快照可以在新库中零外调读取，首次查询其他未存范围需要联网。
@@ -91,6 +91,8 @@ node ./node_modules/@devcodex/world-regions/examples/server.mjs
 `listChildren` 查看直属层级。查询省内各层的城市时，使用 `listOptions({ withinId, role: 'city', sort: 'id' })` 并按游标续页。使用同一范围进行搜索和提交校验。香港等独立 ISO 入口按核实的行政路径归属。自治州、盟和地区可以用于导航。具有主权国家和城市国家类型证据的同一实体可兼有 `country` 和 `city` 角色。
 
 升级 1.0.1 旧库前先做包含 WAL 内容的 SQLite 一致性备份，升级后复用原路径。离线可以查已存数据。旧选项范围首次联网使用时会重核，包括旧版本缓存的空范围。多实例部署尽量让续页回到原实例，遇到 `CURSOR_INVALID` 从首屏重查。 [升级与运维](docs/deployment.md)
+
+离线时可继续分页读取稳定的待重核结果，元数据仍会标示 `NEEDS_REVALIDATION`。名称排序遇到尚未取得的候选时会提示 `SCOPE_TOO_BROAD`，此时可缩小范围或改用 `sort: 'id'`。默认 10 秒的查询预算涵盖排队、上游请求、回退和重试。
 
 - [接口和错误处理](docs/api.md) · [持久化、离线和升级](docs/deployment.md)
 - [数据来源、覆盖与快照复验](docs/data.md) · [使用示例](examples)

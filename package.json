@@ -1,6 +1,6 @@
 {
   "name": "@devcodex/world-regions",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "On-demand administrative regions for Node.js, stored in the application's SQLite database",
   "license": "MIT",
   "homepage": "https://github.com/devcodex-labs/world-regions#readme",

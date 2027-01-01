@@ -9,7 +9,7 @@ An administrative regions library for Node.js backends. Country and territory en
 Use Node.js 24.15.0 or a later release in the Node 24 line. Install the pinned version from the public npm registry in your application directory.
 
 ```sh
-npm install @devcodex/world-regions@1.0.2
+npm install @devcodex/world-regions@1.0.3
 ```
 
 You can also build a local tarball from the source directory.
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 Install the tarball in your application directory. Replace the example path with the location of your tarball.
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.2.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.3.tgz
 ```
 
 The package has no runtime npm dependencies or install lifecycle scripts. Installing the package and creating an instance do not fetch data. A valid country snapshot can be read in a fresh database with no outbound requests. The first lookup of another uncached scope needs a network connection.
@@ -91,6 +91,8 @@ By default, an access after 180 days can trigger a background refresh. Set `refr
 Use `listChildren` for immediate administrative children. To find cities at any depth within a province, use `listOptions({ withinId, role: 'city', sort: 'id' })` and follow its cursor. Use the same scope for search and validation. Entries such as Hong Kong use the verified administrative path to determine ISO scope. Autonomous prefectures, leagues, and prefectures can appear as navigation nodes. A sovereign city-state with evidence for both types can carry `country` and `city` roles on the same ID.
 
 Before upgrading a 1.0.1 database, take a consistent SQLite backup that includes WAL contents. Keep the existing database path after upgrading. Saved data remains available offline. On first online use, the library rechecks old option scopes, including cached empty scopes. Route continuation requests to the same instance when possible. Start again from the first page after `CURSOR_INVALID`. [Persistence and upgrades](docs/deployment.md)
+
+Stable offline results can continue paging while their metadata reports `NEEDS_REVALIDATION`. When name order cannot be guaranteed across the remaining candidates, narrow the scope or set `sort: 'id'`. The default 10-second budget covers queueing, upstream requests, fallbacks, and retries.
 
 - [API and errors (Chinese)](docs/api.md) · [Persistence, offline use and upgrades (Chinese)](docs/deployment.md)
 - [Data sources, coverage and snapshot verification (Chinese)](docs/data.md) · [Examples](examples)

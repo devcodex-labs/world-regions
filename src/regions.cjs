@@ -8,7 +8,7 @@ const {
 const { Wikidata, RULE_VERSION, classify, upstreamInvalid, isChild, countryConflict } = require('./wikidata.cjs')
 const { Store } = require('./store.cjs')
 const { countrySnapshot } = require('./country-snapshot.cjs')
-const { Work, aborted, budget } = require('./work.cjs')
+const { Work, aborted, budget, remainingMs } = require('./work.cjs')
 
 const METHODS = [
   'listCountries', 'listChildren', 'listOptions', 'search', 'getById', 'getByIds', 'getPath', 'resolveCode',
@@ -72,6 +72,14 @@ function cursorValue(binding, cursor) {
 
 function makeCursor(binding, index, version, generation, known, complete) {
   return Buffer.from(json({ binding, index, version, generation, known, complete })).toString('base64url')
+}
+
+function cursorGeneration(range) {
+  return range.generation + (range.invalidated ? ':invalid' : '')
+}
+
+function checkCursorGeneration(cursor, range) {
+  if (cursor && (!range || cursor.generation !== cursorGeneration(range))) throw cursorInvalid()
 }
 
 function cursorFingerprint(items) {
@@ -228,7 +236,9 @@ class Regions {
     this.operations.add(action)
     try {
       const result = await action
-      if (!fallbackTimeoutMs || context.signal.reason?.code !== 'UPSTREAM_TIMEOUT') aborted(context.signal)
+      const timedOut = fallbackTimeoutMs && (context.signal.aborted ?
+        context.signal.reason?.code === 'UPSTREAM_TIMEOUT' : remainingMs(context.signal) === 0)
+      if (!timedOut) aborted(context.signal)
       return result
     } finally {
       this.operations.delete(action)
@@ -291,9 +301,11 @@ class Regions {
       if (!force && !continueFrom && current && current.ticket !== previous?.ticket && !current.invalidated) {
         return { records: { entities: [] }, result: { range: current } }
       }
-      if (continueFrom && (!current || current.generation !== previous?.generation || current.after !== continueFrom)) {
-        if (current && current.generation === previous?.generation) return { records: { entities: [] }, result: { range: current } }
-        throw cursorInvalid()
+      if (continueFrom) {
+        if (!previous || !current || current.invalidated || cursorGeneration(current) !== cursorGeneration(previous)) {
+          throw cursorInvalid()
+        }
+        if (current.after !== continueFrom) return { records: { entities: [] }, result: { range: current } }
       }
       const records = await fetch(db, transportSignal, current, continueFrom)
       const newIds = sorted(records.ids)
@@ -505,9 +517,12 @@ class Regions {
     return { items: [], nextCursor: null, meta: { source: 'sqlite', fetchedAt: null, stale: false, coverage, reason } }
   }
 
-  async renderList(result, options, binding, signal, { accept, warmGraph = true, incremental = false } = {}) {
-    const store = await this.store.get()
+  async renderList(result, options, binding, signal,
+    { accept, warmGraph = true, incremental = false, pageable = true } = {}) {
     const cursor = cursorValue(binding, options.cursor)
+    if (cursor && !pageable) throw cursorInvalid()
+    checkCursorGeneration(cursor, result.range)
+    const store = await this.store.get()
     const allIds = result.range.ids
     const cacheable = store && result.range.key && allIds.length <= 300
     const key = cacheable ? json([binding, options.language, options.sort === 'id' || incremental,
@@ -542,13 +557,14 @@ class Regions {
         this.listViews.set(key, view)
       }
     }
-    const { items, missingEvidence } = view
+    const { items: allItems, missingEvidence } = view
+    const items = allItems.length > SCOPE_MAX ? allItems.slice(0, SCOPE_MAX) : allItems
+    const truncated = allItems.length > SCOPE_MAX || (items.length === SCOPE_MAX && !!result.range.after)
     const start = cursor?.index ?? 0
     const end = start + options.limit
-    const remoteMore = !!result.range.after && !result.range.invalidated && !this.settings.offline
-    const gen = result.range.generation + (result.range.invalidated ? ':invalid' : '')
+    const remoteMore = !!result.range.after && !truncated && !result.range.invalidated && !this.settings.offline
     const fingerprint = (length, complete) => cursorFingerprint(complete ? items : items.slice(0, length))
-    if (cursor && (cursor.generation !== gen || cursor.known > items.length ||
+    if (cursor && (cursor.known > items.length ||
         cursor.version !== fingerprint(cursor.known, cursor.complete))) throw cursorInvalid()
     const more = end < items.length || remoteMore
     const index = Math.min(end, items.length)
@@ -557,14 +573,11 @@ class Regions {
       ...item, roles: [...item.roles], parentIds: [...item.parentIds], codes: item.codes.map(code => ({ ...code })),
       successors: [...item.successors], relatedIds: [...item.relatedIds]
     })) : selected
-    if (!page.length && cursor && !remoteMore) {
-      return { items: [], nextCursor: null, meta: this.scopeMeta(result, items.length, false, missingEvidence) }
-    }
     const complete = !incremental || !!result.range.complete
-    const nextCursor = more && index > start ?
-      makeCursor(binding, index, fingerprint(items.length, complete), gen, items.length, complete) : null
-    const meta = this.scopeMeta(result, items.length, more, missingEvidence)
-    if (more && !nextCursor) meta.reason = 'SCOPE_TOO_BROAD'
+    const nextCursor = pageable && more && index > start ?
+      makeCursor(binding, index, fingerprint(items.length, complete), cursorGeneration(result.range), items.length, complete) : null
+    const meta = this.scopeMeta(result, items.length, more || truncated, missingEvidence)
+    if ((!pageable || truncated || (more && !nextCursor)) && !result.range.invalidated) meta.reason = 'SCOPE_TOO_BROAD'
     return { items: page, nextCursor, meta }
   }
 
@@ -624,7 +637,7 @@ class Regions {
       const store = await this.store.get()
       const display = { ...options, sort: options.sort ?? (scope.withinId ? 'name' : 'id') }
       const { parent, unknown, ...descriptorScope } = scope
-      if (query && !options.refresh) return this.searchInternal(query, options, signal, scope, binding, true)
+      if (query && !options.refresh) return this.searchInternal(query, options, signal, scope, binding, { verifiedOptions: true })
       const extraSelf = scopeSelf(scope, store)
       const term = query && normalize(query)
       const accept = (entity, graph) => (!term || this.matches(entity, term)) && optionMembership(entity, scope, graph)
@@ -644,7 +657,8 @@ class Regions {
           { existing: id => db.entity(id), known, territorial: db.entity(scope.countryId)?.territorial })
       }
       const previous = store?.scope(descriptor.key)
-      if (cursor && (!previous || previous.invalidated || cursor.generation !== previous.generation ||
+      checkCursorGeneration(cursor, previous)
+      if (cursor && ((!this.settings.offline && previous.requiresRevalidation) ||
           (display.sort === 'name' && previous.after))) throw cursorInvalid()
       if (!previous && this.settings.offline) {
         if (!extraSelf.length) throw offlineMiss()
@@ -652,13 +666,19 @@ class Regions {
         return this.renderList({ range, source: 'sqlite' }, options, binding, signal, { accept })
       }
       let result = await this.range(descriptor, options, signal, load)
+      if (query) {
+        await this.loadAliases(result.range.ids, signal)
+        return this.searchInternal(query, options, signal, scope, binding,
+          { verifiedOptions: true, source: result.source })
+      }
       for (let loads = 0; ; loads++) {
         const page = withSelf(result)
-        if (page.range.after && (display.sort === 'name' || page.range.ids.length >= SCOPE_MAX - 100)) {
+        const pageable = display.sort !== 'name' || !page.range.after
+        if (page.range.after && (!pageable || page.range.ids.length >= SCOPE_MAX - 100)) {
           page.range = { ...page.range, after: null, complete: false, reason: 'SCOPE_TOO_BROAD' }
         }
-        if (query && options.refresh) await this.loadAliases(page.range.ids, signal)
-        const rendered = await this.renderList(page, display, binding, signal, { accept, incremental: display.sort !== 'name' })
+        const rendered = await this.renderList(page, display, binding, signal,
+          { accept, pageable, incremental: display.sort !== 'name' })
         if (rendered.items.length >= options.limit || !page.range.after || page.range.invalidated ||
             this.settings.offline || options.refresh || loads >= 2) return rendered
         let remainderLimit
@@ -702,7 +722,7 @@ class Regions {
     return true
   }
 
-  async searchInternal(query, options, signal, scope, binding, verifiedOptions = false) {
+  async searchInternal(query, options, signal, scope, binding, { verifiedOptions = false, source = 'sqlite' } = {}) {
     const term = normalize(query)
     const explicitLanguage = options.searchLanguage === undefined ? undefined : language(options.searchLanguage)
     const langs = explicitLanguage ? languageKeys(explicitLanguage) : undefined
@@ -710,7 +730,6 @@ class Regions {
     let store = await this.store.get()
     let cover = this.coverForSearch(scope, store)
     let complete = cover?.complete && !cover.invalidated
-    let source = 'sqlite'
     if (complete && this.source.completeAliases) {
       if (!cursor && cover.ids.length <= 200) {
         try {
@@ -732,6 +751,7 @@ class Regions {
       ids = paging.ids
       time = paging.time
       reason = paging.reason
+      complete = paging.complete
     } else if (cursor && !complete && !this.settings.offline) {
       throw cursorInvalid()
     } else if (!cursor && !complete && !this.settings.offline) {
@@ -753,15 +773,14 @@ class Regions {
       }
     }
     if (!ids.length && this.settings.offline && !store) throw offlineMiss()
-    if (!complete && !this.settings.offline && !cursor) {
-      if (this.searchPages.size >= SEARCH_CACHE_SIZE) this.searchPages.delete(this.searchPages.keys().next().value)
-      const remembered = ids.slice(0, SCOPE_MAX)
-      this.searchPages.set(binding, { ids: remembered, time, reason, expires: this.now() + SEARCH_TTL })
-      ids = remembered
+    const remember = !complete && !this.settings.offline && !cursor
+    if (remember && ids.length > SCOPE_MAX) {
+      ids = ids.slice(0, SCOPE_MAX)
+      reason = 'SCOPE_TOO_BROAD'
     }
     const result = { range: { ids, complete: !!complete, fetchedAt: time, reason,
       generation: hash([ids, reason]) }, source }
-    return this.renderList(result, options, binding, signal, {
+    const page = await this.renderList(result, options, binding, signal, {
       accept: (entity, graph) => {
         if (explicitLanguage && !this.matches(entity, term, langs)) return false
         if (verifiedOptions) return optionMembership(entity, scope, graph)
@@ -769,6 +788,12 @@ class Regions {
         return match === 'unverified' ? match : match === 'match'
       }
     })
+    if (remember && page.nextCursor) {
+      this.searchPages.delete(binding)
+      if (this.searchPages.size >= SEARCH_CACHE_SIZE) this.searchPages.delete(this.searchPages.keys().next().value)
+      this.searchPages.set(binding, { ids, time, reason, complete: !!complete, expires: this.now() + SEARCH_TTL })
+    }
+    return page
   }
 
   search(input, opts = {}) {
@@ -1017,7 +1042,7 @@ class Regions {
       const visited = new Set()
       const queue = countries.map(code => ({ code, depth: 0 }))
       while (queue.length && visited.size < 500) {
-        if (signal.aborted) break
+        if (signal.aborted || !remainingMs(signal)) break
         const next = queue.shift()
         const key = next.id ?? next.code
         if (visited.has(key)) continue
@@ -1046,8 +1071,9 @@ class Regions {
           failures.push({ scope: key, code: error.code ?? 'UPSTREAM_INVALID', retryable: error.retryable ?? false })
         }
       }
+      const stopped = signal.aborted || !remainingMs(signal)
       for (const next of queue) {
-        failures.push({ scope: next.id ?? next.code, code: signal.aborted ? 'ABORTED' : 'SCOPE_TOO_BROAD', retryable: true })
+        failures.push({ scope: next.id ?? next.code, code: stopped ? 'ABORTED' : 'SCOPE_TOO_BROAD', retryable: true })
       }
       return { succeeded, failures }
     }, 60000)

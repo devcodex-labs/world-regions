@@ -2,7 +2,7 @@
 
 const { setTimeout: wait } = require('node:timers/promises')
 const { QID, ISO_BASELINE, RegionsError, unavailable, compare, sorted, unique, chunks } = require('./model.cjs')
-const { Work, aborted, abortError, budget } = require('./work.cjs')
+const { Work, aborted, abortError, budget, remainingMs, waitFor, withCancellation } = require('./work.cjs')
 const { projectionQuery, projectedRows, FIELD_KEYS } = require('./wikidata-projection.cjs')
 
 const RULE_VERSION = 5
@@ -11,6 +11,8 @@ const WDQS = 'https://query.wikidata.org/sparql'
 const MAX_DIRECT = 350
 const MAX_SCOPE_HOPS = 5
 const MAX_PAYLOAD = 32 * 1024 * 1024
+const RETRY_DELAY_MS = 150
+const MAX_WDQS_ATTEMPT_MS = 25000
 const KNOWN_FIELDS = FIELD_KEYS
 const knownCountryTypes = new Map([
   ['Q3624078', 256], ['Q6256', 128], ['Q10711424', 96], ['Q779415', 64], ['Q161243', 32],
@@ -258,7 +260,10 @@ function scopedCandidates(root, candidate, limit) {
 function retryAfter(header, now) {
   if (header === null) return undefined
   const seconds = Number(header)
-  if (header.trim() && Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds * 1000))
+  if (header.trim() && Number.isFinite(seconds)) {
+    const ms = Math.max(0, Math.ceil(seconds * 1000))
+    return Number.isSafeInteger(now + ms) ? ms : undefined
+  }
   const until = Date.parse(header)
   return Number.isNaN(until) ? undefined : Math.max(0, until - now)
 }
@@ -300,11 +305,16 @@ class Gate {
 const gate = new Gate()
 const requests = new Work()
 
-async function decode(response) {
+function temporaryFailure(code, message, retryAfterMs) {
+  if (retryAfterMs !== undefined) gate.blockedUntil = Math.max(gate.blockedUntil, Date.now() + retryAfterMs)
+  return new RegionsError(code, message, { retryable: true, retryAfterMs })
+}
+
+async function decode(response, signal) {
   if (!response.body) throw upstreamInvalid('Wikidata returned an empty body')
   const length = Number(response.headers.get('content-length'))
   if (length > MAX_PAYLOAD) {
-    await response.body.cancel()
+    response.body.cancel().catch(() => {})
     throw upstreamInvalid('Wikidata response exceeds the per-request byte limit')
   }
   const buffers = []
@@ -312,11 +322,11 @@ async function decode(response) {
   const stream = response.body.getReader()
   try {
     for (;;) {
-      const chunk = await stream.read()
+      const chunk = await waitFor(stream.read(), signal)
       if (chunk.done) break
       bytes += chunk.value.byteLength
       if (bytes > MAX_PAYLOAD) {
-        await stream.cancel()
+        stream.cancel().catch(() => {})
         throw upstreamInvalid('Wikidata response exceeds the per-request byte limit')
       }
       buffers.push(chunk.value)
@@ -326,6 +336,7 @@ async function decode(response) {
     if (error instanceof SyntaxError) throw upstreamInvalid('Wikidata returned invalid JSON', error)
     throw error
   } finally {
+    if (signal.aborted) stream.cancel().catch(() => {})
     stream.releaseLock()
   }
 }
@@ -344,47 +355,66 @@ class Wikidata {
   }
 
   async fetch(url, signal) {
+    const wdqs = url.hostname === 'query.wikidata.org'
+    let longerWdqs = false
     for (let attempt = 0; attempt < 2; attempt++) {
       let error
+      let deadline
       await gate.enter(signal)
-      const deadline = budget(signal, url.hostname === 'query.wikidata.org' ? 4200 : 7000)
       try {
         aborted(signal)
         const startDelay = gate.blockedUntil - Date.now()
         if (startDelay > 0) {
           throw new RegionsError('RATE_LIMITED', 'Wikidata requested a pause', { retryable: true, retryAfterMs: startDelay })
         }
-        const response = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': this.userAgent },
-          redirect: 'error', signal: deadline.signal })
+        const remaining = remainingMs(signal)
+        // Give WDQS lookups with longer budgets more time while retaining room for a retry.
+        // The parent budget still bounds both attempts and the optional projection keeps its own shorter cap.
+        longerWdqs ||= wdqs && Number.isFinite(remaining) && remaining > 10000
+        let attemptMs = wdqs ? 4200 : 7000
+        if (longerWdqs) {
+          const share = attempt === 0 ? Math.floor((remaining - RETRY_DELAY_MS) * 0.6) : remaining
+          attemptMs = Math.min(MAX_WDQS_ATTEMPT_MS, Math.max(attemptMs, share))
+        }
+        deadline = budget(signal, attemptMs)
+        const response = await waitFor(fetch(url, { headers: { Accept: 'application/json', 'User-Agent': this.userAgent },
+          redirect: 'error', signal: deadline.signal }), deadline.signal)
+        const defer = retryAfter(response.headers.get('retry-after'), Date.now())
         if (response.ok) {
-          const object = await decode(response)
+          const object = await decode(response, deadline.signal)
+          aborted(deadline.signal)
           if (object?.error) {
-            if (['maxlag', 'ratelimited'].includes(object.error.code)) throw unavailable('RATE_LIMITED', 'Wikidata is throttling requests')
+            const code = object.error.code
+            if (['maxlag', 'ratelimited'].includes(code)) {
+              throw temporaryFailure('RATE_LIMITED', 'Wikidata is throttling requests', defer)
+            }
+            if (code === 'cirrussearch-too-busy-error') {
+              throw temporaryFailure('UPSTREAM_UNAVAILABLE', 'Wikidata search is temporarily busy', defer)
+            }
             throw upstreamInvalid('Wikidata returned an API error: ' + String(object.error.code).slice(0, 80))
           }
           return object
         }
-        await response.body?.cancel()
-        const deferred = retryAfter(response.headers.get('retry-after'), Date.now())
+        response.body?.cancel().catch(() => {})
         if (response.status === 429 || response.status === 503) {
-          const delay = deferred ?? 250
-          gate.blockedUntil = Math.max(gate.blockedUntil, Date.now() + delay)
-          throw new RegionsError('RATE_LIMITED', 'Wikidata is temporarily limiting requests',
-            { retryable: true, retryAfterMs: delay })
+          throw temporaryFailure('RATE_LIMITED', 'Wikidata is temporarily limiting requests', defer ?? 250)
         }
-        if (response.status >= 500) throw unavailable('UPSTREAM_UNAVAILABLE', 'Wikidata service returned ' + response.status)
+        if (response.status >= 500) {
+          throw temporaryFailure('UPSTREAM_UNAVAILABLE', 'Wikidata service returned ' + response.status, defer)
+        }
         throw upstreamInvalid('Wikidata rejected the request (' + response.status + ')')
       } catch (cause) {
-        if (signal.aborted) throw abortError(signal)
-        error = deadline.signal.aborted ? abortError(deadline.signal) : cause instanceof RegionsError ? cause :
+        aborted(signal)
+        error = deadline?.signal.aborted ? abortError(deadline.signal) : cause instanceof RegionsError ? cause :
           unavailable('UPSTREAM_UNAVAILABLE', 'Cannot connect to Wikidata', cause)
-        if (!error.retryable || attempt === 1 || (error.retryAfterMs ?? 0) > 1000) throw error
+        const delay = error.retryAfterMs ?? RETRY_DELAY_MS
+        if (!error.retryable || attempt === 1 || delay > 1000 || delay >= remainingMs(signal)) throw error
       } finally {
-        deadline.dispose()
+        deadline?.dispose()
         gate.release()
       }
       try {
-        await wait(error.retryAfterMs ?? 150, undefined, { signal })
+        await wait(error.retryAfterMs ?? RETRY_DELAY_MS, undefined, { signal })
       } catch {
         throw abortError(signal)
       }
@@ -511,7 +541,7 @@ class Wikidata {
     const batches = chunks(ids, 50)
     const results = new Array(batches.length)
     const stop = new AbortController()
-    const groupSignal = AbortSignal.any([signal, stop.signal])
+    const groupSignal = withCancellation(signal, stop.signal)
     let next = 0
     const worker = async () => {
       while (next < batches.length && !groupSignal.aborted) {
