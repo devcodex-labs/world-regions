@@ -244,7 +244,11 @@ async function main() {
   }
 
   async function geography(module) {
-    const regions = open(module, 'controls-' + module.version, 'regions', 'zh-CN')
+    const directory = 'controls-' + module.version
+    const regions = open(module, directory, 'zhejiang-options', 'zh-CN')
+    const yiwu = open(module, directory, 'yiwu-search', 'zh-CN')
+    const hongKong = open(module, directory, 'hong-kong', 'zh-CN')
+    const singapore = open(module, directory, 'singapore', 'zh-CN')
     try {
       const zhejiang = { countryCode: 'CN', withinId: 'Q16967', role: 'city' }
       let cursor
@@ -263,28 +267,28 @@ async function main() {
       }
       assert.ok(pause || !cursor || ids.includes('Q1011138'), 'Yiwu must be reachable by normal pagination')
       await check(module, 1, 'zhejiang-yiwu', async () => {
-        const result = await regions.search('义乌', zhejiang)
+        const result = await yiwu.search('义乌', zhejiang)
         assert.ok(result.items.some(item => item.id === 'Q1011138' && item.selectable))
         return page(result)
       })
       await check(module, 1, 'hong-kong-sha-tin', async () => {
-        const result = await regions.search('沙田区', { countryCode: 'HK', role: 'county' })
+        const result = await hongKong.search('沙田区', { countryCode: 'HK', role: 'county' })
         assert.ok(result.items.some(item => item.id === 'Q15019' && item.selectable && item.countryCode === 'HK'))
         return page(result)
       })
       await check(module, 1, 'hong-kong-iso-selection', async () => {
-        const result = await regions.validateSelection('Q15019', { countryCode: 'CN', role: 'county' })
+        const result = await hongKong.validateSelection('Q15019', { countryCode: 'CN', role: 'county' })
         assert.equal(result.status, 'invalid')
         assert.equal(result.reason, 'COUNTRY_MISMATCH')
         return { status: result.status, reason: result.reason }
       })
       await check(module, 1, 'singapore-city-state', async () => {
-        const result = await regions.listOptions({ countryCode: 'SG', role: 'city', includeSelf: true })
+        const result = await singapore.listOptions({ countryCode: 'SG', role: 'city', includeSelf: true })
         assert.ok(result.items.some(item => item.id === 'Q334' && item.selectable &&
           item.roles.includes('city') && item.roles.includes('country')))
         return page(result)
       })
-    } finally { await regions.close() }
+    } finally { await Promise.all([regions.close(), yiwu.close(), hongKong.close(), singapore.close()]) }
   }
 
   try {
