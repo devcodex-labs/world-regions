@@ -9,7 +9,7 @@ An administrative regions library for Node.js backends. Country and territory en
 Use Node.js 24.15.0 or a later release in the Node 24 line. Install the pinned version from the public npm registry in your application directory.
 
 ```sh
-npm install @devcodex/world-regions@1.0.3
+npm install @devcodex/world-regions@1.0.4
 ```
 
 You can also build a local tarball from the source directory.
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 Install the tarball in your application directory. Replace the example path with the location of your tarball.
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.3.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.4.tgz
 ```
 
 The package has no runtime npm dependencies or install lifecycle scripts. Installing the package and creating an instance do not fetch data. A valid country snapshot can be read in a fresh database with no outbound requests. The first lookup of another uncached scope needs a network connection.

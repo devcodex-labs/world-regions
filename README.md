@@ -9,7 +9,7 @@
 使用 Node.js 24.15.0 或更高的 24.x 版本。在应用目录从公共 npm 源安装固定版本。
 
 ```sh
-npm install @devcodex/world-regions@1.0.3
+npm install @devcodex/world-regions@1.0.4
 ```
 
 也可以在源码目录打出本地包。
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 然后在应用目录从本地归档安装。将示例路径替换成归档的实际位置。
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.3.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.4.tgz
 ```
 
 包没有运行时 npm 依赖，也没有安装生命周期脚本。安装和创建实例都不会下载数据。有效的国家快照可以在新库中零外调读取，首次查询其他未存范围需要联网。

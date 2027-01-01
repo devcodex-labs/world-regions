@@ -1,6 +1,7 @@
 'use strict'
 
 const { setTimeout: wait } = require('node:timers/promises')
+const { performance } = require('node:perf_hooks')
 const { QID, ISO_BASELINE, RegionsError, unavailable, compare, sorted, unique, chunks } = require('./model.cjs')
 const { Work, aborted, abortError, budget, remainingMs, waitFor, withCancellation } = require('./work.cjs')
 const { projectionQuery, projectedRows, FIELD_KEYS } = require('./wikidata-projection.cjs')
@@ -12,6 +13,7 @@ const MAX_DIRECT = 350
 const MAX_SCOPE_HOPS = 5
 const MAX_PAYLOAD = 32 * 1024 * 1024
 const RETRY_DELAY_MS = 150
+const MAX_RETRY_WAIT_MS = 1000
 const MAX_WDQS_ATTEMPT_MS = 25000
 const KNOWN_FIELDS = FIELD_KEYS
 const knownCountryTypes = new Map([
@@ -274,6 +276,23 @@ class Gate {
   queue = []
   blockedUntil = 0
 
+  async enterAfter(signal, retryAt, retryError, waitDeadline) {
+    for (;;) {
+      aborted(signal)
+      const now = performance.now()
+      const readyAt = Math.max(retryAt, this.blockedUntil)
+      if (readyAt <= now) return this.enter(signal)
+      const delay = Math.ceil(readyAt - now)
+      if (readyAt > waitDeadline || delay >= remainingMs(signal)) {
+        if (retryAt > this.blockedUntil) throw retryError
+        throw new RegionsError('RATE_LIMITED', 'Wikidata requested a pause',
+          { retryable: true, retryAfterMs: delay })
+      }
+      try { await wait(delay, undefined, { signal }) }
+      catch { throw abortError(signal) }
+    }
+  }
+
   async enter(signal) {
     aborted(signal)
     if (this.active < 4) {
@@ -306,7 +325,7 @@ const gate = new Gate()
 const requests = new Work()
 
 function temporaryFailure(code, message, retryAfterMs) {
-  if (retryAfterMs !== undefined) gate.blockedUntil = Math.max(gate.blockedUntil, Date.now() + retryAfterMs)
+  if (retryAfterMs !== undefined) gate.blockedUntil = Math.max(gate.blockedUntil, performance.now() + retryAfterMs)
   return new RegionsError(code, message, { retryable: true, retryAfterMs })
 }
 
@@ -357,16 +376,19 @@ class Wikidata {
   async fetch(url, signal) {
     const wdqs = url.hostname === 'query.wikidata.org'
     let longerWdqs = false
+    let retryAt = 0
+    let retryError
     for (let attempt = 0; attempt < 2; attempt++) {
-      let error
       let deadline
-      await gate.enter(signal)
+      const waitDeadline = performance.now() + MAX_RETRY_WAIT_MS
+      for (;;) {
+        await gate.enterAfter(signal, retryAt, retryError, waitDeadline)
+        // Recheck at dispatch because another response could have started a cooldown.
+        if (gate.blockedUntil <= performance.now()) break
+        gate.release()
+      }
       try {
         aborted(signal)
-        const startDelay = gate.blockedUntil - Date.now()
-        if (startDelay > 0) {
-          throw new RegionsError('RATE_LIMITED', 'Wikidata requested a pause', { retryable: true, retryAfterMs: startDelay })
-        }
         const remaining = remainingMs(signal)
         // Give WDQS lookups with longer budgets more time while retaining room for a retry.
         // The parent budget still bounds both attempts and the optional projection keeps its own shorter cap.
@@ -405,18 +427,15 @@ class Wikidata {
         throw upstreamInvalid('Wikidata rejected the request (' + response.status + ')')
       } catch (cause) {
         aborted(signal)
-        error = deadline?.signal.aborted ? abortError(deadline.signal) : cause instanceof RegionsError ? cause :
+        const error = deadline?.signal.aborted ? abortError(deadline.signal) : cause instanceof RegionsError ? cause :
           unavailable('UPSTREAM_UNAVAILABLE', 'Cannot connect to Wikidata', cause)
         const delay = error.retryAfterMs ?? RETRY_DELAY_MS
-        if (!error.retryable || attempt === 1 || delay > 1000 || delay >= remainingMs(signal)) throw error
+        if (!error.retryable || attempt === 1 || delay > MAX_RETRY_WAIT_MS || delay >= remainingMs(signal)) throw error
+        retryError = error
+        retryAt = performance.now() + delay
       } finally {
         deadline?.dispose()
         gate.release()
-      }
-      try {
-        await wait(error.retryAfterMs ?? RETRY_DELAY_MS, undefined, { signal })
-      } catch {
-        throw abortError(signal)
       }
     }
   }
