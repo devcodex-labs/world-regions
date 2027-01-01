@@ -1,0 +1,89 @@
+# world-regions
+
+[English](README.en.md)
+
+面向 Node.js 后端的行政区划查询库。国家和地区入口使用随包提供的 Wikidata 快照，其他范围按需查询。应用通过本地 SQLite 保留已获得的数据和原始标签。
+
+## 安装
+
+使用 Node.js 24.15.0 或更高的 24.x 版本。当前包名为 `@devcodex/world-regions`，版本为 1.0.0，尚未发布到 npm。先在源码目录打出本地包。
+
+```sh
+git clone https://github.com/devcodex-labs/world-regions.git
+cd world-regions
+npm pack --ignore-scripts
+```
+
+然后在应用目录从本地归档安装。将示例路径替换成归档的实际位置。
+
+```sh
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.0.tgz
+```
+
+包没有运行时 npm 依赖，也没有安装生命周期脚本。安装和创建实例都不会下载数据。有效的国家快照可以在新库中零外调读取，首次查询其他未存范围需要联网。
+
+## 快速开始
+
+将以下内容保存为 `regions.mjs`，再运行 `node regions.mjs`。示例先从国家入口取得真实 ID，然后选择一个可提交的省级节点。校验由服务端给出业务范围，成功后可保存返回的规范 ID。
+
+```js
+import { createRegions } from '@devcodex/world-regions'
+
+const regions = createRegions()
+try {
+  const { items: countries } = await regions.listCountries({ language: 'zh-CN' })
+  const country = countries.find(item => item.countryCode === 'CN')
+  if (!country) throw new Error('CN is absent from the returned country scope')
+
+  const { items: provinces } = await regions.listChildren(country.id, { language: 'zh-CN', limit: 100 })
+  const province = provinces.find(item => item.selectable && item.roles.includes('province'))
+  if (!province) throw new Error('The returned page has no province options')
+
+  const selection = await regions.validateSelection(
+    { id: province.id, dataVersion: province.dataVersion },
+    { withinId: country.id, countryCode: country.countryCode, role: 'province' }
+  )
+  if (selection.status !== 'valid') throw new Error(selection.reason)
+  console.log(await regions.getById(selection.id, { language: 'en', includePath: true }))
+} finally {
+  await regions.close()
+}
+```
+
+也可以在应用目录运行包内示例。先将 TypeScript 示例复制到应用目录，再用 Node.js 的类型擦除运行，也可以用项目的 TypeScript 编译器按 NodeNext 方式检查声明。浏览器示例通过本地宿主服务访问库，服务只绑定 `127.0.0.1:3000`。
+
+```sh
+node ./node_modules/@devcodex/world-regions/examples/quick-start.mjs
+node ./node_modules/@devcodex/world-regions/examples/commonjs.cjs
+cp ./node_modules/@devcodex/world-regions/examples/typescript.mts ./regions-example.mts
+node ./regions-example.mts
+node ./node_modules/@devcodex/world-regions/examples/server.mjs
+```
+
+## 接口
+
+| 场景 | 方法 |
+|---|---|
+| 国家和地区、逐级展开 | `listCountries`、`listChildren` |
+| 按范围和角色选项、按名称搜索 | `listOptions`、`search` |
+| 详情、批量回填、行政路径 | `getById`、`getByIds`、`getPath` |
+| 编码反查、提交校验 | `resolveCode`、`validateSelection` |
+| 手动更新、预热、关闭 | `refresh`、`refreshChildren`、`preload`、`close` |
+
+9 个查询方法和 4 个管理方法返回 Promise。列表按 `nextCursor` 续页并检查 `meta.coverage`。即使没有下一页，`partial` 和 `unknown` 仍表示缺证；`fetched` 表示指定范围已取完。界面展示用 `language`，查询输入可另设 `searchLanguage`。原始标签缺失时可回退，`requestedLanguage`、`resolvedLanguage` 和 `fallback` 记录实际选择。
+
+批量详情按输入顺序返回每项状态。提交校验区分 `valid`、`invalid` 和 `unverified`，历史订单可保存自己的已选名称和路径快照。运行故障可通过异常的 `code`、`retryable` 和可选的 `retryAfterMs` 处理，离线范围缺失会返回 `OFFLINE_MISS`。
+
+## SQLite 和刷新
+
+默认路径是应用工作目录下的 `./data/world-regions.sqlite`，在首次读取时按需创建。生产配置可使用固定的可写绝对路径，读取 `regions.databasePath` 核对。升级时复用该路径，已建库可使用 `requireExisting: true` 防止路径错误时创建新库。常驻服务应复用一个实例，退出时等待 `regions.close()`。
+
+默认在资料满 180 天后再次访问时尝试后台刷新。设置 `refreshInterval: false` 关闭自动刷新，仍可执行在线冷查询和手动更新。显式 `refresh(id)` 更新实体，`refreshChildren(parentId)` 更新直属列表，省略父 ID 则更新国家入口。设置 `offline: true` 后可使用国家快照和已存范围，所有网络查询和手动更新均被禁用。通过代理访问 Wikidata 时，可用 Node.js 的 `--use-env-proxy` 加载宿主代理配置。
+
+## 文档和数据
+
+- [接口和错误处理](docs/api.md) · [持久化、离线和升级](docs/deployment.md)
+- [数据来源、覆盖与快照复验](docs/data.md) · [使用示例](examples)
+- [MIT 代码许可](LICENSE) · [Wikidata 结构化数据与 CC0](https://www.wikidata.org/wiki/Wikidata:Data_access)
+
+在源码目录运行 `npm ci --ignore-scripts` 安装开发依赖，再运行 `npm test`。本次本地安装与运行验收使用 Ubuntu 原生 Node.js 和 SQLite。行政区划覆盖受 Wikidata 证据所限。

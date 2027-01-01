@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order delivery region</title>
+<style>
+  body { color: #17272f; background: #f5f8f7; font: 1rem system-ui, sans-serif; margin: 3rem auto; padding: 0 1rem; max-width: 38rem }
+  form { display: grid; gap: 1rem; background: white; border: 1px solid #d6e4e1; padding: 1.5rem; border-radius: .65rem }
+  label { display: grid; gap: .25rem } select, input, button { font: inherit; padding: .5rem }
+  button { justify-self: start; color: white; background: #185849; border: 0; border-radius: .3rem }
+</style>
+<h1>Order delivery region</h1>
+<form>
+  <label>Country <select id="country"><option value="">Choose a country</option></select></label>
+  <label>Province <select id="province"><option value="">Choose a province</option></select></label>
+  <button type="button" id="moreProvinces" hidden>More provinces</button>
+  <label>Find a city <input id="search" type="search" autocomplete="off"></label>
+  <label>City <select id="city"><option value="">Choose a city</option></select></label>
+  <button type="button" id="moreCities" hidden>More cities</button>
+  <label>Order note <input id="notes" maxlength="500"></label>
+  <button id="save" type="submit">Save order</button>
+  <button type="button" id="cancel">Cancel changes</button>
+  <div id="state" role="status" aria-live="polite"></div>
+</form>
+<script type="module">
+  const $ = id => document.getElementById(id)
+  const controls = ['country', 'province', 'city'].map($)
+  const [country, province, city] = controls
+  const state = $('state')
+  let controller
+  let timer
+  let provinceCursor
+  let cityCursor
+  let savedRegion
+  let editDirty = false
+  let saving = false
+  let lastSubmission
+  let savedNotes = ''
+  let savedOption
+
+  async function api(path, params = {}, options = {}) {
+    const url = new URL(path, location.origin)
+    for (const [key, value] of Object.entries(params)) if (value) url.searchParams.set(key, value)
+    const response = await fetch(url, options)
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.reason ?? data.code ?? data.status)
+    return data
+  }
+
+  function latest(run) {
+    controller?.abort()
+    const active = controller = new AbortController()
+    run(active.signal).catch(error => {
+      if (!active.signal.aborted) state.textContent = error.message + '. You can retry.'
+    })
+  }
+
+  function fill(element, list, append) {
+    if (!append) element.replaceChildren(element.options[0])
+    for (const item of list.filter(item => item.selectable)) {
+      if ([...element.options].some(option => option.value === item.id)) continue
+      const option = new Option(item.label, item.id)
+      option.dataset.version = item.dataVersion
+      element.add(option)
+    }
+  }
+
+  function showCoverage(result) {
+    state.textContent = result.meta.coverage === 'fetched' ? '' : 'Results cover part of the requested area.'
+  }
+
+  function loadChildren(parent, element, cursor) {
+    if (!parent) return
+    latest(async signal => {
+      const result = await api('/api/children', { parent, cursor }, { signal })
+      if (signal.aborted) return
+      const role = element === province ? 'province' : 'city'
+      fill(element, result.items.filter(item => item.roles.includes(role)), !!cursor)
+      if (element === province) {
+        provinceCursor = result.nextCursor
+        $('moreProvinces').hidden = !provinceCursor
+      } else {
+        cityCursor = result.nextCursor
+        $('moreCities').hidden = !cityCursor
+      }
+      showCoverage(result)
+    })
+  }
+
+  function searchCities(cursor) {
+    if (!$('search').value.trim()) return loadChildren(province.value, city, cursor)
+    latest(async signal => {
+      const result = await api('/api/search', { q: $('search').value, within: province.value, cursor }, { signal })
+      if (signal.aborted) return
+      fill(city, result.items, !!cursor)
+      cityCursor = result.nextCursor
+      $('moreCities').hidden = !cityCursor
+      showCoverage(result)
+    })
+  }
+
+  country.addEventListener('change', () => {
+    controller?.abort()
+    clearTimeout(timer)
+    editDirty = true
+    provinceCursor = cityCursor = undefined
+    $('moreProvinces').hidden = $('moreCities').hidden = true
+    fill(province, [])
+    fill(city, [])
+    loadChildren(country.value, province)
+  })
+  province.addEventListener('change', () => {
+    controller?.abort()
+    clearTimeout(timer)
+    editDirty = true
+    cityCursor = undefined
+    $('moreCities').hidden = true
+    $('search').value = ''
+    fill(city, [])
+    loadChildren(province.value, city)
+  })
+  $('search').addEventListener('input', () => {
+    controller?.abort()
+    clearTimeout(timer)
+    cityCursor = undefined
+    $('moreCities').hidden = true
+    timer = setTimeout(() => searchCities(), 230)
+  })
+  city.addEventListener('change', () => { editDirty = true })
+  $('moreProvinces').onclick = () => loadChildren(country.value, province, provinceCursor)
+  $('moreCities').onclick = () => searchCities(cityCursor)
+  document.querySelector('form').onsubmit = async event => {
+    event.preventDefault()
+    if (saving) return
+    saving = true
+    $('save').disabled = true
+    const selected = city.selectedOptions[0]
+    const patch = { notes: $('notes').value }
+    if (editDirty || !savedRegion) patch.region = selected?.value ? { id: selected.value, dataVersion: selected.dataset.version } : null
+    const body = JSON.stringify(patch)
+    if (lastSubmission?.body !== body) lastSubmission = { body, key: crypto.randomUUID() }
+    try {
+      const result = await api('/api/order', {}, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': lastSubmission.key },
+        body
+      })
+      savedRegion = result.order.region
+      savedNotes = result.order.notes
+      if (selected?.value === savedRegion?.id) savedOption = { ...savedRegion, label: selected.text, selectable: true }
+      lastSubmission = undefined
+      editDirty = false
+      state.textContent = 'Saved'
+    } catch (error) {
+      state.textContent = error.message
+    } finally {
+      saving = false
+      $('save').disabled = false
+    }
+  }
+
+  $('cancel').onclick = () => {
+    if (saving) return
+    controller?.abort()
+    clearTimeout(timer)
+    country.value = ''
+    fill(province, [])
+    fill(city, savedOption ? [savedOption] : [])
+    city.value = savedOption?.id ?? ''
+    $('search').value = ''
+    $('notes').value = savedNotes
+    $('moreProvinces').hidden = $('moreCities').hidden = true
+    editDirty = false
+    state.textContent = ''
+  }
+
+  latest(async signal => {
+    const result = await api('/api/countries', {}, { signal })
+    if (signal.aborted) return
+    fill(country, result.items)
+    const order = await api('/api/order', {}, { signal })
+    if (signal.aborted || !order.region) return
+    savedRegion = order.region
+    savedNotes = order.notes
+    $('notes').value = savedNotes
+    const region = await api('/api/region', { id: order.region.id }, { signal })
+    if (signal.aborted) return
+    savedOption = { ...region, selectable: true }
+    fill(city, [savedOption])
+    city.value = region.id
+  })
+</script>
+</html>

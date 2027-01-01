@@ -1,0 +1,57 @@
+{
+  "name": "@devcodex/world-regions",
+  "version": "1.0.0",
+  "description": "On-demand administrative regions for Node.js, stored in the application's SQLite database",
+  "license": "MIT",
+  "homepage": "https://github.com/devcodex-labs/world-regions#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devcodex-labs/world-regions.git"
+  },
+  "bugs": {
+    "url": "https://github.com/devcodex-labs/world-regions/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "commonjs",
+  "main": "./src/index.cjs",
+  "types": "./src/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./src/index.d.mts",
+        "default": "./src/index.mjs"
+      },
+      "require": {
+        "types": "./src/index.d.cts",
+        "default": "./src/index.cjs"
+      }
+    }
+  },
+  "engines": {
+    "node": "^24.15.0"
+  },
+  "files": [
+    "README.en.md",
+    "src/*.cjs",
+    "src/*.mjs",
+    "src/*.d.cts",
+    "src/*.d.mts",
+    "src/countries.json.gz",
+    "examples/*.cjs",
+    "examples/*.mjs",
+    "examples/*.mts",
+    "examples/form.html",
+    "docs/quick-start.en.md",
+    "docs/deployment.md",
+    "docs/api.md",
+    "docs/data.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
