@@ -3,7 +3,7 @@
 Use Node.js 24.15.0 or a later release in the Node 24 line. Install the package from your application directory.
 
 ```sh
-npm install @devcodex/world-regions@1.0.4
+npm install @devcodex/world-regions@1.0.5
 ```
 
 The [English README](../README.en.md) also covers installation from a local tarball, the ESM walkthrough, CommonJS and TypeScript examples, and the SQLite configuration.

@@ -41,24 +41,26 @@ SELECT ?item ?revision (COUNT(DISTINCT ?field) AS ?fieldCount) (GROUP_CONCAT(DIS
 GROUP BY ?item ?revision`
 }
 
-function projectedRows(rows, until) {
+function projectedRows(rows, until, { skipIncomplete = false } = {}) {
   if (rows.length > MAX_PROJECTED_ENTITIES) throw new Error('Projection exceeds its entity bound')
   const seen = new Set()
   const parseTime = (time, precision, end = false) =>
     time ? until({ time: time.startsWith('+') ? time : '+' + time, precision: Number(precision) }, end) : undefined
 
-  return rows.map(row => {
+  const records = []
+  for (const row of rows) {
     const id = /^https?:\/\/www\.wikidata\.org\/entity\/(Q[1-9][0-9]{0,18})$/.exec(row.item?.value ?? '')?.[1]
     const revision = Number(row.revision?.value)
     if (!id || !Number.isSafeInteger(revision) || revision < 1 || seen.has(id)) throw new Error('Invalid projected entity or revision')
     seen.add(id)
+    const fields = row.fields?.value?.split('|')
+    if (!fields?.includes('entity') || fields.length !== Number(row.fieldCount?.value)) {
+      if (skipIncomplete) continue
+      throw new Error('Projected row has missing or truncated fields')
+    }
     const labels = Object.create(null)
     const statements = Object.create(null)
     const claims = new Map()
-    const fields = row.fields?.value?.split('|')
-    if (!fields?.includes('entity') || fields.length !== Number(row.fieldCount?.value)) {
-      throw new Error('Projected row has missing or truncated fields')
-    }
     for (const field of fields) {
       if (field === 'entity') continue
       const parts = field.split(':')
@@ -91,8 +93,9 @@ function projectedRows(rows, until) {
       if (Number.isFinite(starts) && !claim.starts.includes(starts)) claim.starts.push(starts)
       if (Number.isFinite(ends) && !claim.ends.includes(ends)) claim.ends.push(ends)
     }
-    return { id, revision, raw: { labels, statements, aliases: {}, aliasesComplete: false } }
-  })
+    records.push({ id, revision, raw: { labels, statements, aliases: {}, aliasesComplete: false } })
+  }
+  return records
 }
 
 module.exports = { projectionQuery, projectedRows, FIELD_KEYS }

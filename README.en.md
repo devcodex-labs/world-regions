@@ -9,7 +9,7 @@ An administrative regions library for Node.js backends. Country and territory en
 Use Node.js 24.15.0 or a later release in the Node 24 line. Install the pinned version from the public npm registry in your application directory.
 
 ```sh
-npm install @devcodex/world-regions@1.0.4
+npm install @devcodex/world-regions@1.0.5
 ```
 
 You can also build a local tarball from the source directory.
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 Install the tarball in your application directory. Replace the example path with the location of your tarball.
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.4.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.5.tgz
 ```
 
 The package has no runtime npm dependencies or install lifecycle scripts. Installing the package and creating an instance do not fetch data. A valid country snapshot can be read in a fresh database with no outbound requests. The first lookup of another uncached scope needs a network connection.
@@ -93,6 +93,8 @@ Use `listChildren` for immediate administrative children. To find cities at any 
 Before upgrading a 1.0.1 database, take a consistent SQLite backup that includes WAL contents. Keep the existing database path after upgrading. Saved data remains available offline. On first online use, the library rechecks old option scopes, including cached empty scopes. Route continuation requests to the same instance when possible. Start again from the first page after `CURSOR_INVALID`. [Persistence and upgrades](docs/deployment.md)
 
 Stable offline results can continue paging while their metadata reports `NEEDS_REVALIDATION`. When name order cannot be guaranteed across the remaining candidates, narrow the scope or set `sort: 'id'`. The default 10-second budget covers queueing, upstream requests, fallbacks, and retries.
+
+Online search asks Wikidata for candidates when the scope is incompletely covered. It can reuse fresh SQLite entities and retrieve missing aliases and administrative paths as needed. Small nationwide pages sorted by ID load a smaller first batch. Continue with the same query options and cursor.
 
 - [API and errors (Chinese)](docs/api.md) · [Persistence, offline use and upgrades (Chinese)](docs/deployment.md)
 - [Data sources, coverage and snapshot verification (Chinese)](docs/data.md) · [Examples](examples)

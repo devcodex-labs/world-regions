@@ -501,10 +501,12 @@ class Wikidata {
     const byId = new Map()
     if (!ids.length) return { entities: [], redirects: [], missing: [], members: [] }
     for (const batch of chunks(ids, 50)) {
-      const attempt = budget(signal, 3600)
+      // Projection is optional. Keep part of the remaining budget for the authoritative API.
+      aborted(signal)
+      const attempt = budget(signal, Math.min(3600, Math.floor(remainingMs(signal) / 2)))
       try {
         const rows = await this.sparql(projectionQuery(batch, { root, known }), attempt.signal)
-        for (const { id, revision, raw } of projectedRows(rows, until)) {
+        for (const { id, revision, raw } of projectedRows(rows, until, { skipIncomplete: true })) {
           const entity = classify(raw, id, revision, this.now())
           if (!entity) throw upstreamInvalid('Cannot classify a projected entity')
           byId.set(id, entity)
@@ -539,7 +541,7 @@ class Wikidata {
         redirects: 'yes', ids: ids.join('|') }, signal)
       const changed = []
       for (const entity of group) {
-        const resource = result.entities?.[entity.id]
+        const resource = result?.entities?.[entity.id]
         if (!resource || resource.missing !== undefined || resource.lastrevid !== entity.revision || !resource.aliases) {
           changed.push(entity.id)
           continue
@@ -708,7 +710,7 @@ class Wikidata {
       reason: missingEvidence ? 'INSUFFICIENT_DATA' : boundary ? 'SCOPE_TOO_BROAD' : undefined }
   }
 
-  async search(query, language, limit, signal) {
+  async search(query, language, limit, signal, reusable) {
     const lower = language.toLowerCase()
     const inputLanguage = /^(zh-(cn|tw|hk|mo|hans|hant|sg|my)|pt-br)$/.test(lower) ? lower : lower.split('-')[0]
     const response = await this.request(API, { action: 'wbsearchentities', format: 'json', search: query,
@@ -716,7 +718,18 @@ class Wikidata {
     if (!Array.isArray(response?.search)) throw upstreamInvalid('Invalid Wikidata search response')
     const ids = unique(response.search.map(item => item.id))
     if (ids.some(id => !QID.test(id))) throw upstreamInvalid('Invalid Wikidata search result ID')
-    return this.hydrate(ids, signal)
+    const cached = reusable ? ids.map(reusable).filter(Boolean) : []
+    const cachedIds = new Set(cached.map(entity => entity.id))
+    const records = await this.hydrate(ids.filter(id => !cachedIds.has(id)), signal)
+    const fetched = new Map(records.entities.map(entity => [entity.id, entity]))
+    const aliases = await this.completeAliases(cached.filter(entity =>
+      entity.raw.aliasesComplete === false && !fetched.has(entity.id)), signal)
+    for (const entity of aliases.entities) {
+      if (!fetched.has(entity.id) || entity.revision > fetched.get(entity.id).revision) fetched.set(entity.id, entity)
+    }
+    return { entities: [...fetched.values()], redirects: [...records.redirects, ...aliases.redirects],
+      missing: unique([...records.missing, ...aliases.missing]).filter(id => !fetched.has(id)),
+      ids: unique([...cached.filter(entity => entity.raw.aliasesComplete !== false).map(entity => entity.id), ...fetched.keys()]) }
   }
 
   async code(code, signal) {

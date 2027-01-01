@@ -17,6 +17,7 @@ const METHODS = [
 const LOCAL_LANGUAGES = { CN: ['zh', 'zh-hans', 'zh-cn'], JP: ['ja'], VN: ['vi'], TW: ['zh-hant', 'zh-tw'] }
 const SCOPE_MAX = 5000
 const OPTION_BATCH_SIZE = 40
+const INITIAL_ID_BATCH_SIZE = 16
 const PATH_DEPTH = 16
 const SEARCH_CACHE_SIZE = 64
 const SEARCH_TTL = 5 * 60 * 1000
@@ -138,12 +139,18 @@ function contextGraph(store, initial = []) {
   return { find, path, views: new Map() }
 }
 
-function membership(entity, scope, graph) {
+function localEligibility(entity, scope) {
   if (entity.status !== 'current' || !entity.roles.length || entity.navigation) {
     return entity.status === 'unverified' ? 'unverified' : 'inactive'
   }
   if (scope.role && !entity.roles.includes(scope.role)) return 'role'
   if (scope.withinId === entity.id && !scope.includeSelf) return 'scope'
+  return 'match'
+}
+
+function membership(entity, scope, graph) {
+  const eligibility = localEligibility(entity, scope)
+  if (eligibility !== 'match') return eligibility
   if (!scope.countryId && !scope.withinId) return 'match'
   const path = graph.path(entity)
   if (path.status !== 'complete') return 'unverified'
@@ -158,6 +165,14 @@ function optionMembership(entity, scope, graph) {
   if (match === 'unverified') return match
   if (match !== 'match') return false
   return graph.path(entity).status === 'complete' || 'unverified'
+}
+
+function needsScopedPath(entity, scope, graph, excludeRoot = false) {
+  if (excludeRoot && !scope.includeSelf && entity.id === (scope.withinId ?? scope.countryId)) return false
+  // Fetching parents cannot supply missing classification for the candidate itself.
+  if (entity.status === 'unverified') return false
+  const eligibility = membership(entity, scope, graph)
+  return eligibility === 'match' || eligibility === 'unverified'
 }
 
 function scopeSelf(scope, store) {
@@ -518,7 +533,7 @@ class Regions {
   }
 
   async renderList(result, options, binding, signal,
-    { accept, warmGraph = true, incremental = false, pageable = true } = {}) {
+    { accept, needsPath, warmGraph = true, incremental = false, pageable = true } = {}) {
     const cursor = cursorValue(binding, options.cursor)
     if (cursor && !pageable) throw cursorInvalid()
     checkCursorGeneration(cursor, result.range)
@@ -536,8 +551,10 @@ class Regions {
     if (!view) {
       const initial = contextGraph(store)
       const records = allIds.map(initial.find)
-      const candidates = records.filter(entity => entity && (entity.status === 'current' || accept))
-      const covered = !warmGraph || await this.ancestors(candidates, signal)
+      const candidates = [...new Map(records.filter(entity => entity && (entity.status === 'current' || accept))
+        .map(entity => [entity.id, entity])).values()]
+      const hydrate = needsPath ? candidates.filter(entity => needsPath(entity, initial)) : candidates
+      const covered = !warmGraph || await this.ancestors(hydrate, signal)
       const graph = contextGraph(store, candidates)
       let missingEvidence = records.some(entity => !entity)
       const items = []
@@ -641,17 +658,22 @@ class Regions {
       const extraSelf = scopeSelf(scope, store)
       const term = query && normalize(query)
       const accept = (entity, graph) => (!term || this.matches(entity, term)) && optionMembership(entity, scope, graph)
+      const needsPath = (entity, graph) => needsScopedPath(entity, scope, graph, true)
       const withSelf = result => ({ ...result, range: { ...result.range, ids: sorted([...result.range.ids, ...extraSelf]) } })
 
       if (parent?.noChildren) {
         const leaf = await this.childRange(parent, options, signal)
-        return this.renderList(withSelf(leaf), options, binding, signal, { accept })
+        return this.renderList(withSelf(leaf), options, binding, signal, { accept, needsPath })
       }
 
       const descriptor = { key: 'options:' + hash(descriptorScope), kind: 'options', scope: descriptorScope }
       const load = (db, shared, current, continuation, remainderLimit) => {
-        const limit = remainderLimit ?? (!continuation && current?.complete && !current.requiresRevalidation ?
-          Math.max(current.proof?.length ?? 0, options.limit, OPTION_BATCH_SIZE) : Math.max(options.limit, OPTION_BATCH_SIZE))
+        let limit = remainderLimit ?? Math.max(options.limit, OPTION_BATCH_SIZE)
+        if (!current && !options.refresh && !scope.withinId && display.sort === 'id' && options.limit < 20) {
+          limit = Math.max(options.limit * 2, INITIAL_ID_BATCH_SIZE)
+        } else if (!continuation && current?.complete && !current.requiresRevalidation) {
+          limit = Math.max(current.proof?.length ?? 0, limit)
+        }
         const known = continuation ? db.knownAncestors(current.ids, 192) : []
         return this.source.options(scope, continuation ? current.proof ?? [] : [], limit, shared,
           { existing: id => db.entity(id), known, territorial: db.entity(scope.countryId)?.territorial })
@@ -663,7 +685,7 @@ class Regions {
       if (!previous && this.settings.offline) {
         if (!extraSelf.length) throw offlineMiss()
         const range = { ids: extraSelf, complete: false, reason: 'LOCAL_ONLY', generation: hash(extraSelf) }
-        return this.renderList({ range, source: 'sqlite' }, options, binding, signal, { accept })
+        return this.renderList({ range, source: 'sqlite' }, options, binding, signal, { accept, needsPath })
       }
       let result = await this.range(descriptor, options, signal, load)
       if (query) {
@@ -678,7 +700,7 @@ class Regions {
           page.range = { ...page.range, after: null, complete: false, reason: 'SCOPE_TOO_BROAD' }
         }
         const rendered = await this.renderList(page, display, binding, signal,
-          { accept, pageable, incremental: display.sort !== 'name' })
+          { accept, needsPath, pageable, incremental: display.sort !== 'name' })
         if (rendered.items.length >= options.limit || !page.range.after || page.range.invalidated ||
             this.settings.offline || options.refresh || loads >= 2) return rendered
         let remainderLimit
@@ -755,11 +777,16 @@ class Regions {
     } else if (cursor && !complete && !this.settings.offline) {
       throw cursorInvalid()
     } else if (!cursor && !complete && !this.settings.offline) {
-      const key = 'search:' + hash([query, explicitLanguage ?? options.language])
+      const force = options.refresh === true
+      const key = 'search:' + hash([query, explicitLanguage ?? options.language, force])
       try {
-        const found = await this.work.join(key, signal, shared => this.commitCall(key, shared, async (_, sharedSignal) => {
-          const records = await this.source.search(query, explicitLanguage ?? options.language, 50, sharedSignal)
-          return { records, result: { ids: records.entities.map(entity => entity.id) } }
+        const found = await this.work.join(key, signal, shared => this.commitCall(key, shared, async (db, sharedSignal) => {
+          const reusable = force ? undefined : id => {
+            const entity = db.entity(id)
+            if (entity?.id === id && !entity.raw.countrySummary && !this.isStale(entity.fetchedAt)) return entity
+          }
+          const records = await this.source.search(query, explicitLanguage ?? options.language, 50, sharedSignal, reusable)
+          return { records, result: { ids: records.ids ?? records.entities.map(entity => entity.id) } }
         }))
         ids = sorted([...ids, ...found.ids])
         time = this.now()
@@ -781,6 +808,7 @@ class Regions {
     const result = { range: { ids, complete: !!complete, fetchedAt: time, reason,
       generation: hash([ids, reason]) }, source }
     const page = await this.renderList(result, options, binding, signal, {
+      needsPath: (entity, graph) => needsScopedPath(entity, scope, graph, verifiedOptions),
       accept: (entity, graph) => {
         if (explicitLanguage && !this.matches(entity, term, langs)) return false
         if (verifiedOptions) return optionMembership(entity, scope, graph)
