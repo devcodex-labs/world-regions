@@ -8,6 +8,8 @@ const { RegionsError, hash, json, normalize, sorted } = require('./model.cjs')
 
 const APP_ID = 0x5752474e
 const SCHEMA_VERSION = 2
+const SCOPED_PATH_RULE = 5
+const RECHECK_ONLINE = 2
 const BUSY_MS = 450
 const MAX_CACHED_ENTITIES = 512
 const MAX_CACHED_ENTITY_CHARS = 6 * 1024 * 1024
@@ -90,7 +92,8 @@ function region(row) {
 function scopeRow(row) {
   if (!row) return undefined
   return { key: row.key, kind: row.kind, scope: JSON.parse(row.scope), ids: JSON.parse(row.members),
-    fetchedAt: row.fetched_at, ticket: row.ticket, invalidated: !!row.invalidated, ...JSON.parse(row.state) }
+    fetchedAt: row.fetched_at, ticket: row.ticket, invalidated: !!row.invalidated,
+    requiresRevalidation: row.invalidated === RECHECK_ONLINE, ...JSON.parse(row.state) }
 }
 
 function tx(db, run) {
@@ -427,7 +430,19 @@ class Store {
     if (!needsUpdate()) return
     tx(this.db, () => {
       if (!needsUpdate()) return
-      this.reclassify(this.sql('SELECT * FROM regions ORDER BY id').all(), this.now())
+      const priorRule = storedRule()
+      const affected = this.reclassify(this.sql('SELECT * FROM regions ORDER BY id').all(), this.now())
+      if (priorRule < SCOPED_PATH_RULE && this.ruleVersion >= SCOPED_PATH_RULE) {
+        // Path-based options changed even when an old range contains no entity to reclassify.
+        this.sql("UPDATE ranges SET invalidated = ? WHERE kind = 'options'").run(RECHECK_ONLINE)
+        this.sql("DELETE FROM refresh_errors WHERE key GLOB 'options:*'").run()
+        for (const parent of affected.affectedParents) {
+          const key = 'children:' + parent
+          this.sql("UPDATE ranges SET invalidated = ? WHERE kind = 'children' AND key = ?").run(RECHECK_ONLINE, key)
+          this.sql('DELETE FROM refresh_errors WHERE key = ?').run(key)
+        }
+        this.ownViewVersion++
+      }
       this.updateNextTransition()
       this.sql("UPDATE metadata SET value = ? WHERE key = 'rules'").run(this.ruleVersion)
     })
@@ -464,6 +479,7 @@ class Store {
       this.writeEntity(after, before.ticket, before.fetchedAt)
     }
     this.invalidateRanges(undefined, impact)
+    return impact
   }
 
   affected(impact, before, after) {

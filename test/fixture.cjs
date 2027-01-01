@@ -149,11 +149,12 @@ class TestSource {
     return supplied ?? this.records(ids)
   }
 
-  async options(scope, prefix, limit, signal) {
+  async options(scope, prefix, limit, signal, context) {
     const supplied = await this.called('options', [scope, prefix, limit], signal)
     if (supplied) return supplied
+    const root = scope.withinId ?? (context?.territorial ? scope.countryId : undefined)
     const under = (region, seen = new Set()) => {
-      if (!scope.withinId || region.parents.includes(scope.withinId)) return true
+      if (region.parents.includes(root)) return true
       if (seen.has(region.id)) return false
       seen.add(region.id)
       return region.parents.some(id => {
@@ -163,8 +164,8 @@ class TestSource {
     }
     const matches = sorted([...this.map.keys()].filter(id => {
       const item = this.record(id)
-      return item.countryIds.includes(scope.countryId) && item.roles.includes(scope.role) && item.status === 'current' &&
-        ((id === scope.withinId && scope.includeSelf) || under(item))
+      return item.roles.includes(scope.role) && item.status === 'current' &&
+        (root ? under(item) : item.countryIds.includes(scope.countryId))
     }))
     const ids = matches.slice(prefix.length, prefix.length + limit)
     const proof = matches.slice(0, prefix.length + limit).map(id => [id, this.record(id).revision])

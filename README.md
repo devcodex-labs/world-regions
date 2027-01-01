@@ -6,13 +6,13 @@
 
 ## 安装
 
-使用 Node.js 24.15.0 或更高的 24.x 版本。1.0.0 发布到公共 npm 源后，在应用目录运行以下命令安装固定版本。
+使用 Node.js 24.15.0 或更高的 24.x 版本。在应用目录从公共 npm 源安装固定版本。
 
 ```sh
-npm install @devcodex/world-regions@1.0.0
+npm install @devcodex/world-regions@1.0.2
 ```
 
-也可以在源码目录打出本地包，无需等候 npm 发布。
+也可以在源码目录打出本地包。
 
 ```sh
 git clone https://github.com/devcodex-labs/world-regions.git
@@ -23,7 +23,7 @@ npm pack --ignore-scripts
 然后在应用目录从本地归档安装。将示例路径替换成归档的实际位置。
 
 ```sh
-npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.0.tgz
+npm install --ignore-scripts /path/to/devcodex-world-regions-1.0.2.tgz
 ```
 
 包没有运行时 npm 依赖，也没有安装生命周期脚本。安装和创建实例都不会下载数据。有效的国家快照可以在新库中零外调读取，首次查询其他未存范围需要联网。
@@ -87,6 +87,10 @@ node ./node_modules/@devcodex/world-regions/examples/server.mjs
 默认在资料满 180 天后再次访问时尝试后台刷新。设置 `refreshInterval: false` 关闭自动刷新，仍可执行在线冷查询和手动更新。显式 `refresh(id)` 更新实体，`refreshChildren(parentId)` 更新直属列表，省略父 ID 则更新国家入口。设置 `offline: true` 后可使用国家快照和已存范围，所有网络查询和手动更新均被禁用。通过代理访问 Wikidata 时，可用 Node.js 的 `--use-env-proxy` 加载宿主代理配置。
 
 ## 文档和数据
+
+`listChildren` 查看直属层级。查询省内各层的城市时，使用 `listOptions({ withinId, role: 'city', sort: 'id' })` 并按游标续页。使用同一范围进行搜索和提交校验。香港等独立 ISO 入口按核实的行政路径归属。自治州、盟和地区可以用于导航。具有主权国家和城市国家类型证据的同一实体可兼有 `country` 和 `city` 角色。
+
+升级 1.0.1 旧库前先做包含 WAL 内容的 SQLite 一致性备份，升级后复用原路径。离线可以查已存数据。旧选项范围首次联网使用时会重核，包括旧版本缓存的空范围。多实例部署尽量让续页回到原实例，遇到 `CURSOR_INVALID` 从首屏重查。 [升级与运维](docs/deployment.md)
 
 - [接口和错误处理](docs/api.md) · [持久化、离线和升级](docs/deployment.md)
 - [数据来源、覆盖与快照复验](docs/data.md) · [使用示例](examples)

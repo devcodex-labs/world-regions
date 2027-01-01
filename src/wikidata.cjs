@@ -5,10 +5,11 @@ const { QID, ISO_BASELINE, RegionsError, unavailable, compare, sorted, unique, c
 const { Work, aborted, abortError, budget } = require('./work.cjs')
 const { projectionQuery, projectedRows, FIELD_KEYS } = require('./wikidata-projection.cjs')
 
-const RULE_VERSION = 4
+const RULE_VERSION = 5
 const API = 'https://www.wikidata.org/w/api.php'
 const WDQS = 'https://query.wikidata.org/sparql'
 const MAX_DIRECT = 350
+const MAX_SCOPE_HOPS = 5
 const MAX_PAYLOAD = 32 * 1024 * 1024
 const KNOWN_FIELDS = FIELD_KEYS
 const knownCountryTypes = new Map([
@@ -45,6 +46,10 @@ const reviewedTypes = [
   ['Q1221156', ['german_state', ['province']]],
   ['Q4426538', ['development_council', []]],
   ['Q50256', ['hong_kong_district', ['county']]],
+  ['Q788104', ['autonomous_prefecture_of_china', []]],
+  ['Q288653', ['league_of_china', []]],
+  ['Q1045608', ['prefecture_of_china', []]],
+  ['Q5327704', ['japanese_special_ward', ['county']]],
   ['Q467745', ['indian_union_territory', ['province']]],
   ['Q12443800', ['indian_state', ['province']]],
   ['Q20617590', ['brazilian_state', ['province']]],
@@ -75,7 +80,8 @@ const reviewedTypes = [
 ]
 const reviewedClassIds = new Set(reviewedTypes.map(([id]) => id))
 const navigationByParent = new Set(['french_administrative_area', 'constituent_country',
-  'peruvian_department', 'philippine_administrative_region'])
+  'peruvian_department', 'philippine_administrative_region',
+  'autonomous_prefecture_of_china', 'league_of_china', 'prefecture_of_china'])
 
 const types = new Map([
   ['Q1208802', ['direct_administered_municipality', ['province', 'city']]],
@@ -118,8 +124,9 @@ const cityTypes = {
 }
 const countyTypes = {
   CN: ['Q1065118', 'Q1289426', 'Q1336099', 'Q1070990'],
+  HK: ['Q50256'],
   US: [...usCountyTypes, ...usCityCounties],
-  JP: ['Q1054813', 'Q1059478', 'Q4174776'],
+  JP: ['Q5327704', 'Q1054813', 'Q1059478', 'Q4174776'],
   VN: ['Q687188']
 }
 
@@ -178,7 +185,9 @@ function classify(raw, id, revision, now) {
     (!category && !countryCode && archivedType)
   const type = countryCode ? 'country_or_territory' : category?.[1][0] ?? 'unclassified'
   const disputedSubject = !countryCode && classes.includes('Q43263') && classes.includes('Q15239622')
-  const roles = disputedSubject ? [] : sorted([...(countryCode ? ['country'] : []), ...(category?.[1][1] ?? [])])
+  const cityState = countryCode && classes.includes('Q3624078') && classes.includes('Q133442')
+  const roles = disputedSubject ? [] : sorted([...(countryCode ? ['country'] : []),
+    ...(cityState ? ['city'] : []), ...(category?.[1][1] ?? [])])
   const declaredCountries = sorted(current(raw, 'P17', now).filter(item => QID.test(item) && item !== id))
   const countryIds = countryCode ? [id] : declaredCountries
   const territorial = !!countryCode && classes.some(type => nestedTerritoryTypes.has(type))
@@ -228,6 +237,23 @@ const wd = id => 'wd:' + id
 const tuple = list => list.map(wd).join(' ')
 const select = (variables, query, limit, order = '') => 'SELECT DISTINCT ' + variables +
   ' WHERE { ' + query + ' } ' + order + ' LIMIT ' + limit
+
+function descendantPath(root, hops, target) {
+  return Array.from({ length: hops }, (_, i) =>
+    (i + 1 === hops ? target : '?level' + (i + 1)) + ' wdt:P131 ' + (i ? '?level' + i : wd(root)) + ' .'
+  ).join(' ')
+}
+
+function scopedCandidates(root, candidate, limit) {
+  // Anchor each join at the scope root. Checking one extra level detects a deeper, unenumerated branch.
+  const paths = Array.from({ length: MAX_SCOPE_HOPS }, (_, i) =>
+    '{ ' + descendantPath(root, i + 1, '?item') + ' }').join(' UNION ')
+  return select('?item ?revision ?boundary', `
+    hint:Query hint:optimizer "None" .
+    { { ${paths} } ${candidate} }
+    UNION { SELECT (true AS ?boundary) WHERE { ${descendantPath(root, MAX_SCOPE_HOPS + 1, '?leaf')} } LIMIT 1 }
+  `, limit + 1, 'ORDER BY DESC(BOUND(?boundary)) STR(?item)')
+}
 
 function retryAfter(header, now) {
   if (header === null) return undefined
@@ -596,12 +622,19 @@ class Wikidata {
       [...types].filter(([, entry]) => entry[1].includes(role)).map(([key]) => key)
     const classification = allowed ?? [...types].filter(([, entry]) => entry[1].includes(role)).map(([key]) => key)
     if (!classification.length) return { entities: [], redirects: [], ids: [], complete: false, reason: 'INSUFFICIENT_DATA' }
-    const ancestor = withinId && withinId !== countryId ? '?item wdt:P131+ ' + wd(withinId) + ' .' : ''
-    const rows = await this.sparql(select('?item ?revision', `VALUES ?kind { ${tuple(classification)} }
-      ?item wdt:P17 ${wd(countryId)}; wdt:P31 ?kind; schema:version ?revision . ${ancestor}
+    // Territories can be independent ISO entrances while their members declare a sovereign country.
+    const ancestor = withinId && withinId !== countryId ? withinId : context?.territorial ? countryId : undefined
+    const candidate = `VALUES ?kind { ${tuple(classification)} }
+      ?item wdt:P31 ?kind; schema:version ?revision .
       FILTER NOT EXISTS { ?item wdt:P576 ?dissolved . FILTER (?dissolved <= NOW()) }
-    `, prefix.length + limit + 1, 'ORDER BY STR(?item)'), signal)
-    const candidates = rows.map(row => [entityID(row), Number(value(row, 'revision'))])
+    `
+    const cap = prefix.length + limit + 1
+    const query = ancestor ? scopedCandidates(ancestor, candidate, cap) :
+      select('?item ?revision', `${candidate} ?item wdt:P17 ${wd(countryId)} .`, cap, 'ORDER BY STR(?item)')
+    const rows = await this.sparql(query, signal)
+    const boundary = rows.some(row => value(row, 'boundary') === 'true')
+    const candidates = rows.filter(row => value(row, 'boundary') !== 'true')
+      .map(row => [entityID(row), Number(value(row, 'revision'))])
     const consistent = candidates.every(([id, revision], index) =>
       Number.isSafeInteger(revision) && revision > 0 && (!index || compare(candidates[index - 1][0], id) < 0))
     if (!consistent) {
@@ -615,16 +648,15 @@ class Wikidata {
     const chosen = page.map(([id]) => id)
     const revisions = new Map(page)
     const records = await this.listingRecords(chosen, signal, { ...context, root: countryId, revisions })
-    if (records.redirects.length || records.missing.length || records.members.some(item => item.revision !== revisions.get(item.id))) {
+    if (records.redirects.length || records.members.some(item => item.revision !== revisions.get(item.id))) {
       throw new RegionsError('CURSOR_INVALID', 'Candidate revisions changed before the page could be verified')
     }
-    const options = records.members.filter(entity => entity.status === 'current' && entity.roles.includes(role) &&
-      entity.countryIds.includes(countryId) && (scope.includeSelf || entity.id !== withinId))
-    return { ...records, ids: options.map(entity => entity.id),
+    const missingEvidence = records.missing.length > 0 || (ancestor === countryId && candidates.length === 0)
+    return { ...records, ids: chosen,
       proof: [...prefix, ...page],
       after: candidates.length > prefix.length + limit ? chosen.at(-1) : null,
-      complete: candidates.length <= prefix.length + limit && !records.missing.length,
-      reason: records.missing.length ? 'INSUFFICIENT_DATA' : undefined }
+      complete: candidates.length <= prefix.length + limit && !missingEvidence && !boundary,
+      reason: missingEvidence ? 'INSUFFICIENT_DATA' : boundary ? 'SCOPE_TOO_BROAD' : undefined }
   }
 
   async search(query, language, limit, signal) {

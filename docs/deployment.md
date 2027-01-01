@@ -21,7 +21,9 @@ process.once('SIGTERM', () => {
 
 ## 离线与运维权限
 
-用 `preload({ countries: ['CN'], depth: 1 })` 在联网窗口预热并检查失败项。清点应用需要的实际层级，超出范围时按需再加载。设置 offline: true 后复用同一文件。首次读取国家可从随包快照建库，其他未存范围返回 OFFLINE_MISS。离线模式禁止出网和手动更新。国家快照沿用原始采集时间，重新安装不刷新资料年龄。refreshInterval: false 允许冷查询和手动刷新，已有资料达到 180 天后仍可在元数据中看到年龄。
+用 `preload({ countries: ['CN'], depth: 1 })` 在联网窗口预热并检查失败项。清点应用需要的实际层级，超出范围时按需再加载。设置 offline: true 后复用同一文件。新库可从随包快照按 ID 或编码读取国家，国家名称搜索可初始化快照索引。其他未存范围返回 OFFLINE_MISS。离线模式禁止出网和手动更新。国家快照沿用原始采集时间，重新安装不刷新资料年龄。已有资料达到 180 天后仍可在元数据中看到年龄。
+
+普通查询的 10 秒默认预算包括排队和重试。监测时分别记录联网冷查、热查和重开，并区分 UPSTREAM_TIMEOUT、RATE_LIMITED 与 OFFLINE_MISS。游标绑定范围代次，搜索续页还可能依赖实例内状态。多实例尽量路由回原实例，否则收到 CURSOR_INVALID 后从首页重试。
 
 刷新参数、网络操作日志和数据库路径保留在服务端。前端需要的字段可通过业务接口显式投影。避免向 Wikidata 查询参数传入客户个人信息。
 
@@ -33,4 +35,4 @@ process.once('SIGTERM', () => {
 
 回退到仅能识别较旧规则的模块时，先停止进程，再使用该模块可识别的备份。向前升级会在原 SQLite 库上重算规则。
 
-规则升版重算可用原始字段并将受影响范围标为待核。关闭自动刷新或开启离线时保留该标记供应用决定是否手动更新。SQLite 使用 Node.js 的同步 API，应用应按实际工作负载检查事件循环延迟。 [SQLite WAL](https://sqlite.org/wal.html) · [SQLite 备份](https://sqlite.org/backup.html)
+从 1.0.1 升级会在事务中重算原始字段，并将旧选项缓存和受新分类影响的直属缓存标为待核。离线保留原资料，联网首次查询受影响范围时按新规则重新取得候选，即使 refreshInterval 为 false。常规过期数据仍遵循应用的自动刷新设置。SQLite 使用 Node.js 的同步 API，应用应按实际工作负载检查事件循环延迟。 [SQLite WAL](https://sqlite.org/wal.html) · [SQLite 备份](https://sqlite.org/backup.html)

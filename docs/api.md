@@ -7,7 +7,7 @@ createRegions 同步创建实例。实例上的 9 个查询与 4 个管理方法
 | `createRegions(config?)` | 返回实例。database 默认从创建时的 cwd 解析，language 默认 en，offline 和 requireExisting 默认 false。refreshInterval 以正整数天计或指定 false。userAgent 可用部署方服务联系信息覆盖。 |
 | `listCountries(options?)` | 返回已核实的国家和地区入口，附未决代码和碰撞摘要。首次读取可使用随包快照，fetchedAt 显示原采集时间。 |
 | `listChildren(parentId, options?)` | 返回已核实的直属下级。导航节点可以显示且不可提交。 |
-| `listOptions(options)` | 必须给出 role 和 countryCode 或 withinId。includeSelf 允许与角色相符的上级本身进入选项。可传 query。refresh: true 为从首屏起的手动更新。 |
+| `listOptions(options)` | 必须给出 role 和 countryCode 或 withinId。按已核实路径选择范围内各层的匹配角色。includeSelf 允许与角色相符的范围根节点本身进入选项。可传 query。refresh: true 为从首屏起的手动更新。 |
 | `search(query, options?)` | 接受 countryCode、withinId、role、includeSelf。searchLanguage 控制匹配，language 控制界面展示。在线未知范围向上游请求候选。 |
 | `getById(id, options?)` | 接受 includePath 和 format。形式为 region 或 option，两者均有 id、value、label。重定向结果带 requestedId。 |
 | `getByIds(ids, options?)` | 选项与单条相同。最多 200 项，保序和保重复。每项独立区分 not_found 与 unavailable。 |
@@ -23,7 +23,9 @@ createRegions 同步创建实例。实例上的 9 个查询与 4 个管理方法
 
 列表结果含 `items`、`nextCursor` 和 `meta`。直属、跨层和搜索默认 20 条，最多 100 条。全国跨层默认按稳定 ID 分页，其他列表按归一化显示名称及 ID 排序。支持 `sort: 'id'`。未完整取得的远程选项在无法保证按名称续页时返回 `SCOPE_TOO_BROAD`，可缩小到行政上级。游标与查询条件和结果版本绑定。
 
-`meta.coverage` 为 fetched、partial、unknown 或 not_applicable。fetched 说明已取得所定义范围，真实世界的行政清单可能存在源数据缺口。遇到 `MORE_PAGES` 继续翻页。`INSUFFICIENT_DATA` 代表没有足够证据确定结果完整性。Wikidata 明确列出的下级存在待分类项时，已确认的下级以 partial 返回。完整范围中筛选无结果时为 `NO_MATCH`。未取得确定结果时省略总数。
+带行政上级的联网枚举检查锚定在上级的有界路径，避免无界遍历。当前最多枚举五级，探测到更深分支时返回 `SCOPE_TOO_BROAD`。可缩小上级范围，或按名称搜索并用完整路径核实已知候选。
+
+`meta.coverage` 为 fetched、partial、unknown 或 not_applicable。fetched 说明已取得所定义范围，真实世界的行政清单可能存在源数据缺口。遇到 `MORE_PAGES` 继续翻页。已取得的候选因类型或路径缺证无法纳入时返回 `INSUFFICIENT_DATA`。明确不符合角色或范围的项可正常排除。完整范围中筛选无结果时为 `NO_MATCH`。未取得确定结果时省略总数。国家范围以唯一完整行政路径的 ISO 入口为准。
 
 `selectable` 和 `hasChildren` 独立。hasChildren 可为 true、false 或 null，null 时可继续尝试加载。name 保留原始地名，label 可包含上级、编码或 ID。返回 requestedLanguage、resolvedLanguage 和 fallback，已有标签缺少目标语言时按兼容标签、英文、可识别当地标签和其他已存名称回退。已知 QID 可作为最终显示占位。
 

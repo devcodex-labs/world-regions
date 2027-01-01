@@ -28,7 +28,8 @@ function countrySnapshot() {
       const raw = { labels, aliases: {}, statements: { P31: types.map(stmt), P297: [stmt(code)] }, countrySummary: true }
       return { code, id, revision, raw }
     })
-    bundled = { rows, byCode: new Map(rows.map(row => [row.code, row])), timestamp, collisions: source.collisions }
+    bundled = { rows, byCode: new Map(rows.map(row => [row.code, row])),
+      byId: new Map(rows.map(row => [row.id, row])), timestamp, collisions: source.collisions }
     return bundled
   } catch (cause) {
     throw new RegionsError('STORAGE_ERROR', 'Cannot read the packaged country snapshot', { cause })

@@ -56,9 +56,13 @@ function cursorValue(binding, cursor) {
   if (cursor === undefined) return null
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(cursor)) throw cursorInvalid()
-    const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+    const decoded = Buffer.from(cursor, 'base64url')
+    if (decoded.toString('base64url') !== cursor) throw cursorInvalid()
+    const value = JSON.parse(decoded.toString('utf8'))
     if (!value || value.binding !== binding || !Number.isSafeInteger(value.index) ||
-        value.index < 1 || value.index > SCOPE_MAX || typeof value.version !== 'string' ||
+        value.index < 1 || value.index > SCOPE_MAX || typeof value.complete !== 'boolean' ||
+        typeof value.version !== 'string' || !/^[A-Za-z0-9_-]{28}$/.test(value.version) ||
+        typeof value.generation !== 'string' || !/^[A-Za-z0-9_-]{28}(?::invalid)?$/.test(value.generation) ||
         !Number.isSafeInteger(value.known) || value.known < value.index || value.known > SCOPE_MAX) throw cursorInvalid()
     return value
   } catch {
@@ -131,19 +135,27 @@ function membership(entity, scope, graph) {
     return entity.status === 'unverified' ? 'unverified' : 'inactive'
   }
   if (scope.role && !entity.roles.includes(scope.role)) return 'role'
-  if (scope.countryId && !entity.countryIds.includes(scope.countryId)) {
-    const countries = graph.path(entity).paths.map(path => path[0].id)
-    if (!countries.includes(scope.countryId)) return entity.countryIds.length || countries.length ? 'country' : 'unverified'
-  }
-  if (scope.withinId) {
-    if (entity.id === scope.withinId) return scope.includeSelf ? 'match' : 'scope'
-    const path = graph.path(entity)
-    if (path.status === 'complete') {
-      return path.paths[0].some(item => item.id === scope.withinId) ? 'match' : 'scope'
-    }
-    return 'unverified'
-  }
+  if (scope.withinId === entity.id && !scope.includeSelf) return 'scope'
+  if (!scope.countryId && !scope.withinId) return 'match'
+  const path = graph.path(entity)
+  if (path.status !== 'complete') return 'unverified'
+  if (scope.countryId && path.paths[0][0].id !== scope.countryId) return 'country'
+  if (scope.withinId && !path.paths[0].some(item => item.id === scope.withinId)) return 'scope'
   return 'match'
+}
+
+function optionMembership(entity, scope, graph) {
+  if (!scope.includeSelf && entity.id === (scope.withinId ?? scope.countryId)) return false
+  const match = membership(entity, scope, graph)
+  if (match === 'unverified') return match
+  if (match !== 'match') return false
+  return graph.path(entity).status === 'complete' || 'unverified'
+}
+
+function scopeSelf(scope, store) {
+  if (!scope.includeSelf) return []
+  const candidate = scope.parent ?? (scope.countryId && store?.entity(scope.countryId))
+  return candidate && (!scope.role || candidate.roles.includes(scope.role)) ? [candidate.id] : []
 }
 
 function render(entity, options, graph, store) {
@@ -186,12 +198,6 @@ function pathFields(entity, options, graph, store) {
 function hasUnloadedAliases(entity) {
   return entity && (entity.raw.aliasesComplete === false ||
     (entity.raw.countrySummary && entity.raw.aliasesComplete !== true))
-}
-
-function directRole(parent, role) {
-  return (parent?.type === 'province_of_china' && role === 'city') ||
-    (parent?.id === 'Q148' && role === 'province') ||
-    (['prefecture_level_city', 'prefecture_city_without_counties', 'direct_administered_municipality'].includes(parent?.type) && role === 'county')
 }
 
 class Regions {
@@ -294,12 +300,14 @@ class Regions {
       const ids = continueFrom ? unique([...current.ids, ...newIds]) : newIds
       if (continueFrom && newIds.some(id => current.ids.includes(id))) throw upstreamInvalid('Duplicate entity across upstream pages')
       const same = current && json(ids) === json(current.ids) && (records.after ?? null) === current.after
-      const generation = current && (continueFrom || same) ? current.generation : hash([key, db.nextTicket()])
-      const next = { key, kind, scope, ids, generation, after: records.after ?? null, complete: records.complete,
-        notApplicable: records.notApplicable ?? false, reason: records.reason, issues: records.issues,
+      const generation = current && !current.requiresRevalidation && (continueFrom || same) ?
+        current.generation : hash([key, db.nextTicket()])
+      const previousGap = continueFrom && current.reason === 'INSUFFICIENT_DATA'
+      const next = { key, kind, scope, ids, generation, after: records.after ?? null, complete: records.complete && !previousGap,
+        notApplicable: records.notApplicable ?? false, reason: records.reason ?? (previousGap ? current.reason : undefined), issues: records.issues,
         proof: records.proof }
       if (ids.length > SCOPE_MAX) throw upstreamInvalid('Region scope exceeds the local page limit')
-      if (current?.ids.length && !continueFrom) {
+      if (current?.ids.length && !current.requiresRevalidation && !continueFrom) {
         const removals = current.ids.filter(id => !ids.includes(id))
         const abrupt = !ids.length || (current.complete && !next.complete)
         const supported = records.entities.filter(item => removals.includes(item.id) &&
@@ -310,7 +318,7 @@ class Regions {
       }
       return { records, range: { ...next, firstFetchedAt: continueFrom ? current.fetchedAt : undefined } }
     }, previous)
-    if (!force && !continueFrom && previous) {
+    if (!force && !continueFrom && previous && (!previous.requiresRevalidation || this.settings.offline)) {
       this.background(key, store, acquire, previous.invalidated || this.isStale(previous.fetchedAt))
       return { range: previous, source: 'sqlite' }
     }
@@ -326,6 +334,22 @@ class Regions {
     const store = await this.store.get(true)
     aborted(signal)
     if (!store.scope('countries')) store.seedCountries(this.loadCountrySnapshot())
+  }
+
+  async seedCountryIds(ids, signal) {
+    if (!this.loadCountrySnapshot) return
+    const store = await this.store.get()
+    if (store?.scope('countries')) return
+    const missing = ids.filter(id => !store?.entity(id))
+    if (!missing.length) return
+    const snapshot = this.loadCountrySnapshot()
+    const known = missing.map(id => snapshot.byId.get(id)).filter(Boolean)
+    if (!known.length) return
+    const opened = await this.store.get(true)
+    for (const country of known) {
+      aborted(signal)
+      opened.seedCountry(country, snapshot.timestamp)
+    }
   }
 
   async getCountry(countryCode, signal) {
@@ -352,7 +376,8 @@ class Regions {
     return result.range.ids.length === 1 ? opened.entity(result.range.ids[0]) : undefined
   }
 
-  async entities(ids, signal, { force = false, strict = false, background = true } = {}) {
+  async entities(ids, signal, { force = false, strict = false, background = true, seedRoots = false } = {}) {
+    if (!force && (seedRoots || this.settings.offline)) await this.seedCountryIds(ids, signal)
     const store = await this.store.get()
     const result = new Map()
     const unresolved = []
@@ -415,7 +440,7 @@ class Regions {
       if (!ids.length) break
       if (visited.size + ids.length > SCOPE_MAX) return false
       for (const id of ids) visited.add(id)
-      const entries = await this.entities(ids, signal, { background: false })
+      const entries = await this.entities(ids, signal, { background: false, seedRoots: true })
       if (!this.settings.offline) {
         const territories = sorted(frontier.flatMap(child => child.parents.filter(id => {
           const parent = entries.get(id)?.entity
@@ -441,20 +466,20 @@ class Regions {
   }
 
   async inferScope(options, signal) {
-    let parent
-    let country
-    if (options.withinId) parent = await this.getParent(options.withinId, signal)
-    const prior = await this.store.get()
-    const knownParentCountry = parent?.countryCode ?? (parent?.countryIds.length === 1 && prior?.entity(parent.countryIds[0])?.countryCode)
-    if (parent && options.countryCode && knownParentCountry && knownParentCountry !== options.countryCode) {
-      invalid('The country and ancestor constraints conflict')
-    }
-    if (options.countryCode) country = await this.getCountry(options.countryCode, signal)
-    if (country && parent && parent.countryIds.length && !parent.countryIds.includes(country.id)) {
-      invalid('The country and ancestor constraints conflict')
-    }
-    const countryId = country?.id ?? (parent?.countryIds.length === 1 ? parent.countryIds[0] : null)
+    const country = options.countryCode ? await this.getCountry(options.countryCode, signal) : undefined
+    const parent = options.withinId ? await this.getParent(options.withinId, signal) : undefined
     const store = await this.store.get()
+    let path = parent && contextGraph(store).path(parent)
+    if (parent && path.status === 'partial') {
+      await this.ancestors([parent], signal)
+      path = contextGraph(store).path(parent)
+    }
+    const root = path?.status === 'complete' ? path.paths[0][0] : undefined
+    if (country && root && country.id !== root.id) {
+      invalid('The country and ancestor constraints conflict')
+    }
+    // A sole declaration can guide candidate retrieval. Membership still requires a verified path.
+    const countryId = country?.id ?? root?.id ?? (parent?.countryIds.length === 1 ? parent.countryIds[0] : null)
     return {
       parent, countryId, countryCode: options.countryCode ?? parent?.countryCode ?? (countryId && store?.entity(countryId)?.countryCode),
       withinId: parent?.id ?? options.withinId, role: options.role,
@@ -463,13 +488,13 @@ class Regions {
     }
   }
 
-  scopeMeta(result, remainder, more = false) {
+  scopeMeta(result, remainder, more = false, missingEvidence = false) {
     const { range, source } = result
     const stale = range.invalidated || this.isStale(range.fetchedAt)
     const coverage = range.notApplicable ? 'not_applicable' :
-      range.invalidated || more || !range.complete ? (range.ids.length ? 'partial' : 'unknown') : 'fetched'
+      range.invalidated || more || !range.complete || missingEvidence ? (range.ids.length ? 'partial' : 'unknown') : 'fetched'
     const reason = (range.invalidated && 'NEEDS_REVALIDATION') ||
-      range.reason || (coverage === 'not_applicable' && 'NO_APPLICABLE_LEVEL') ||
+      (missingEvidence && 'INSUFFICIENT_DATA') || range.reason || (coverage === 'not_applicable' && 'NO_APPLICABLE_LEVEL') ||
       (more && 'MORE_PAGES') || (coverage === 'fetched' && !remainder && 'NO_MATCH') ||
       (!range.complete && 'INSUFFICIENT_DATA') || undefined
     return { source, fetchedAt: displayDate(range.fetchedAt), stale, coverage, reason,
@@ -492,23 +517,32 @@ class Regions {
       this.listViews.clear()
       this.listViewStamp = stamp
     }
-    let items = key && this.listViews.get(key)
-    if (!items) {
+    let view = key && this.listViews.get(key)
+    if (!view) {
       const initial = contextGraph(store)
-      const candidates = allIds.map(initial.find).filter(entity => entity?.status === 'current')
+      const records = allIds.map(initial.find)
+      const candidates = records.filter(entity => entity && (entity.status === 'current' || accept))
       const covered = !warmGraph || await this.ancestors(candidates, signal)
       const graph = contextGraph(store, candidates)
-      items = candidates.filter(entity => !accept || accept(entity, graph)).map(entity => render(entity, options, graph, store))
+      let missingEvidence = records.some(entity => !entity)
+      const items = []
+      for (const entity of candidates) {
+        const result = accept ? accept(entity, graph) : true
+        if (result === 'unverified') missingEvidence = true
+        if (result === true && entity.status === 'current') items.push(render(entity, options, graph, store))
+      }
       if (options.sort === 'id' || incremental) items.sort((a, b) => compare(a.id, b.id))
       else {
         const order = new Map(items.map(item => [item.id, normalize(item.name)]))
         items.sort((a, b) => compare(order.get(a.id), order.get(b.id)) || compare(a.id, b.id))
       }
+      view = { items, missingEvidence }
       if (key && covered && stamp === this.listViewStamp && stamp === store.viewStamp()) {
         if (this.listViews.size >= 8) this.listViews.delete(this.listViews.keys().next().value)
-        this.listViews.set(key, items)
+        this.listViews.set(key, view)
       }
     }
+    const { items, missingEvidence } = view
     const start = cursor?.index ?? 0
     const end = start + options.limit
     const remoteMore = !!result.range.after && !result.range.invalidated && !this.settings.offline
@@ -524,12 +558,12 @@ class Regions {
       successors: [...item.successors], relatedIds: [...item.relatedIds]
     })) : selected
     if (!page.length && cursor && !remoteMore) {
-      return { items: [], nextCursor: null, meta: this.scopeMeta(result, items.length, false) }
+      return { items: [], nextCursor: null, meta: this.scopeMeta(result, items.length, false, missingEvidence) }
     }
     const complete = !incremental || !!result.range.complete
     const nextCursor = more && index > start ?
       makeCursor(binding, index, fingerprint(items.length, complete), gen, items.length, complete) : null
-    const meta = this.scopeMeta(result, items.length, more)
+    const meta = this.scopeMeta(result, items.length, more, missingEvidence)
     if (more && !nextCursor) meta.reason = 'SCOPE_TOO_BROAD'
     return { items: page, nextCursor, meta }
   }
@@ -568,8 +602,9 @@ class Regions {
       const parent = await this.getParent(parentId, signal)
       if (!parent || parent.status !== 'current') return this.empty('INSUFFICIENT_DATA')
       const result = await this.childRange(parent, { ...options, refresh: false }, signal)
+      const direct = new Set(result.range.ids)
       return this.renderList(result, options, binding, signal,
-        { accept: item => isChild(item, parent, new Set(result.range.ids)) })
+        { accept: item => isChild(item, parent, direct) })
     })
   }
 
@@ -587,38 +622,43 @@ class Regions {
       const scope = await this.inferScope(options, signal)
       if (!scope.countryId || scope.unknown) return this.empty('INSUFFICIENT_DATA')
       const store = await this.store.get()
+      const display = { ...options, sort: options.sort ?? (scope.withinId ? 'name' : 'id') }
       const { parent, unknown, ...descriptorScope } = scope
       if (query && !options.refresh) return this.searchInternal(query, options, signal, scope, binding, true)
-      const extraSelf = scope.includeSelf && parent ? [parent.id] : []
-      const accept = (entity, graph) => membership(entity, scope, graph) === 'match' &&
-        graph.path(entity).status === 'complete' && (!query || this.matches(entity, normalize(query)))
+      const extraSelf = scopeSelf(scope, store)
+      const term = query && normalize(query)
+      const accept = (entity, graph) => (!term || this.matches(entity, term)) && optionMembership(entity, scope, graph)
       const withSelf = result => ({ ...result, range: { ...result.range, ids: sorted([...result.range.ids, ...extraSelf]) } })
 
-      if (parent && directRole(parent, scope.role)) {
-        const direct = await this.childRange(parent, options, signal)
-        if (query && options.refresh) await this.loadAliases(direct.range.ids, signal)
-        return this.renderList(withSelf(direct), options, binding, signal, { accept })
+      if (parent?.noChildren) {
+        const leaf = await this.childRange(parent, options, signal)
+        return this.renderList(withSelf(leaf), options, binding, signal, { accept })
       }
 
       const descriptor = { key: 'options:' + hash(descriptorScope), kind: 'options', scope: descriptorScope }
       const load = (db, shared, current, continuation, remainderLimit) => {
-        const limit = remainderLimit ?? (!continuation && current?.complete ?
+        const limit = remainderLimit ?? (!continuation && current?.complete && !current.requiresRevalidation ?
           Math.max(current.proof?.length ?? 0, options.limit, OPTION_BATCH_SIZE) : Math.max(options.limit, OPTION_BATCH_SIZE))
         const known = continuation ? db.knownAncestors(current.ids, 192) : []
-        return this.source.options(scope, continuation ? current.proof ?? [] : [], limit, shared, { existing: id => db.entity(id), known })
+        return this.source.options(scope, continuation ? current.proof ?? [] : [], limit, shared,
+          { existing: id => db.entity(id), known, territorial: db.entity(scope.countryId)?.territorial })
       }
       const previous = store?.scope(descriptor.key)
       if (cursor && (!previous || previous.invalidated || cursor.generation !== previous.generation ||
-          (options.sort === 'name' && previous.after))) throw cursorInvalid()
-      if (!previous && this.settings.offline) throw offlineMiss()
+          (display.sort === 'name' && previous.after))) throw cursorInvalid()
+      if (!previous && this.settings.offline) {
+        if (!extraSelf.length) throw offlineMiss()
+        const range = { ids: extraSelf, complete: false, reason: 'LOCAL_ONLY', generation: hash(extraSelf) }
+        return this.renderList({ range, source: 'sqlite' }, options, binding, signal, { accept })
+      }
       let result = await this.range(descriptor, options, signal, load)
       for (let loads = 0; ; loads++) {
         const page = withSelf(result)
-        if (page.range.after && (options.sort === 'name' || page.range.ids.length >= SCOPE_MAX - 100)) {
+        if (page.range.after && (display.sort === 'name' || page.range.ids.length >= SCOPE_MAX - 100)) {
           page.range = { ...page.range, after: null, complete: false, reason: 'SCOPE_TOO_BROAD' }
         }
         if (query && options.refresh) await this.loadAliases(page.range.ids, signal)
-        const rendered = await this.renderList(page, options, binding, signal, { accept, incremental: options.sort !== 'name' })
+        const rendered = await this.renderList(page, display, binding, signal, { accept, incremental: display.sort !== 'name' })
         if (rendered.items.length >= options.limit || !page.range.after || page.range.invalidated ||
             this.settings.offline || options.refresh || loads >= 2) return rendered
         let remainderLimit
@@ -644,10 +684,11 @@ class Regions {
   coverForSearch(scope, store) {
     if (scope.unknown) return undefined
     if (scope.role === 'country' && !scope.withinId && !scope.countryId) return store?.scope('countries')
-    if (scope.parent && directRole(scope.parent, scope.role)) return store?.scope('children:' + scope.parent.id)
+    if (scope.parent?.noChildren && !scope.includeSelf) return store?.scope('children:' + scope.parent.id)
     if (!scope.role || !scope.countryId) return undefined
     const { parent, unknown, ...descriptor } = scope
-    return store?.scope('options:' + hash(descriptor))
+    const range = store?.scope('options:' + hash(descriptor))
+    return range && { ...range, ids: sorted([...range.ids, ...scopeSelf(scope, store)]) }
   }
 
   async loadAliases(ids, signal) {
@@ -720,10 +761,14 @@ class Regions {
     }
     const result = { range: { ids, complete: !!complete, fetchedAt: time, reason,
       generation: hash([ids, reason]) }, source }
-    return this.renderList(result, options, binding, signal,
-      { accept: (entity, graph) => membership(entity, scope, graph) === 'match' &&
-        (!verifiedOptions || graph.path(entity).status === 'complete') &&
-        (!explicitLanguage || this.matches(entity, term, langs)) })
+    return this.renderList(result, options, binding, signal, {
+      accept: (entity, graph) => {
+        if (explicitLanguage && !this.matches(entity, term, langs)) return false
+        if (verifiedOptions) return optionMembership(entity, scope, graph)
+        const match = membership(entity, scope, graph)
+        return match === 'unverified' ? match : match === 'match'
+      }
+    })
   }
 
   search(input, opts = {}) {
@@ -734,6 +779,9 @@ class Regions {
       const binding = hash(['search', query, options.countryCode, options.withinId, options.role, options.includeSelf ?? false,
         options.language, options.searchLanguage, options.sort, options.limit])
       cursorValue(binding, options.cursor)
+      if (this.settings.offline && options.role === 'country' && !options.countryCode && !options.withinId) {
+        await this.seedCountries(signal)
+      }
       const scope = await this.inferScope(options, signal)
       if (scope.unknown) return this.empty('INSUFFICIENT_DATA')
       return this.searchInternal(query, options, signal, scope, binding)
