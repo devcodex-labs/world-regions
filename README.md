@@ -6,7 +6,13 @@
 
 ## 安装
 
-使用 Node.js 24.15.0 或更高的 24.x 版本。当前包名为 `@devcodex/world-regions`，版本为 1.0.0，尚未发布到 npm。先在源码目录打出本地包。
+使用 Node.js 24.15.0 或更高的 24.x 版本。1.0.0 发布到公共 npm 源后，在应用目录运行以下命令安装固定版本。
+
+```sh
+npm install @devcodex/world-regions@1.0.0
+```
+
+也可以在源码目录打出本地包，无需等候 npm 发布。
 
 ```sh
 git clone https://github.com/devcodex-labs/world-regions.git
@@ -87,3 +93,7 @@ node ./node_modules/@devcodex/world-regions/examples/server.mjs
 - [MIT 代码许可](LICENSE) · [Wikidata 结构化数据与 CC0](https://www.wikidata.org/wiki/Wikidata:Data_access)
 
 在源码目录运行 `npm ci --ignore-scripts` 安装开发依赖，再运行 `npm test`。本次本地安装与运行验收使用 Ubuntu 原生 Node.js 和 SQLite。行政区划覆盖受 Wikidata 证据所限。
+
+## npm 发版
+
+先在 `main` 上完成复审并同步 `package.json` 与锁文件的版本。为该提交创建带说明的 `vX.Y.Z` 标签，仅推送该标签。发布工作流会核对标签、版本和提交归属，测试并安装候选包。首版 `v1.0.0` 的工作流仅校验候选包，校验通过后由维护者在本机发布并为本包绑定可信发布。后续正式标签由 GitHub Actions 通过 npm OIDC 发布，随后从公共源安装并核对完整性。重跑已发布版本时会核对归档一致性。 [发布工作流](.github/workflows/publish.yml) · [npm 可信发布](https://docs.npmjs.com/trusted-publishers/)

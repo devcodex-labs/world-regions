@@ -6,7 +6,13 @@ An administrative regions library for Node.js backends. Country and territory en
 
 ## Install
 
-Use Node.js 24.15.0 or a later release in the Node 24 line. The package is named `@devcodex/world-regions` and is at version 1.0.0. It has yet to be published to npm. Build a local tarball from the source directory.
+Use Node.js 24.15.0 or a later release in the Node 24 line. Once 1.0.0 is available on the public npm registry, install that version from your application directory.
+
+```sh
+npm install @devcodex/world-regions@1.0.0
+```
+
+You can also build a local tarball from the source directory before the npm release.
 
 ```sh
 git clone https://github.com/devcodex-labs/world-regions.git
@@ -87,3 +93,7 @@ By default, an access after 180 days can trigger a background refresh. Set `refr
 - [MIT code license](LICENSE) · [Wikidata structured data and CC0](https://www.wikidata.org/wiki/Wikidata:Data_access)
 
 From the source directory, install development dependencies with `npm ci --ignore-scripts` and run `npm test`. The current installation and runtime checks used native Node.js and SQLite on Ubuntu. Regional coverage depends on the available Wikidata evidence.
+
+## npm releases
+
+Review the release commit on `main` and keep the versions in `package.json` and the lockfile in sync. Create an annotated `vX.Y.Z` tag for that commit and push it explicitly. The release workflow checks the tag, version, and commit history, then tests and installs the candidate. For `v1.0.0`, CI checks the candidate and a maintainer publishes it locally before configuring trusted publishing for the package. Later stable tags publish through npm OIDC on GitHub Actions, followed by an install and integrity check from the public registry. Reruns of published versions verify that the archive matches. [Release workflow](.github/workflows/publish.yml) · [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
